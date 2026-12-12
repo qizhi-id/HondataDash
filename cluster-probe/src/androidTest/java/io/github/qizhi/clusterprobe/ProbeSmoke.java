@@ -49,6 +49,7 @@ public class ProbeSmoke extends Instrumentation {
         if(v instanceof ViewGroup){ViewGroup g=(ViewGroup)v;for(int n=0;n<g.getChildCount();n++){Button b=button(g.getChildAt(n),label);if(b!=null)return b;}}
         return null;
     }
+    static void requireClick(Button b){if(!b.performClick())throw new IllegalStateException("export button click failed");}
     @Override public void onStart(){
         Bundle out=new Bundle();
         try{
@@ -70,10 +71,15 @@ public class ProbeSmoke extends Instrumentation {
             File report=MainActivity.report(dir);verify(report,true);
             MainActivity b=(MainActivity)startActivitySync(new Intent(c,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TASK));waitForIdleSync();
             final Button export=button(b.getWindow().getDecorView(),"保存到 Download 文件夹");require(export!=null,"missing export UI");
-            runOnMainSync(()->export.performClick());
-            File downloads=new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),report.getName());
-            await(()->downloads.isFile()&&downloads.length()==report.length(),30000,"legacy Downloads export");
+            runOnMainSync(()->{requireClick(export);});
+            try{await(()->!MainActivity.exportedPath.isEmpty()||MainActivity.exportStatus.startsWith("导出失败"),60000,"legacy external export");}
+            catch(Exception e){throw new Exception(e+"; status="+MainActivity.exportStatus+"; storage="+Environment.getExternalStorageState()+"; download="+Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS));}
+            require(!MainActivity.exportedPath.isEmpty(),"export failed: "+MainActivity.exportStatus);
+            File downloads=new File(MainActivity.exportedPath);
+            require(downloads.getName().equals(report.getName()),"wrong output filename");
+            require(MainActivity.digest(downloads).equals(MainActivity.digest(report)),"external copy digest");
             verify(downloads,true);
+            out.putString("exportPath",downloads.getAbsolutePath());
             runOnMainSync(()->b.startProbe(false,false));
             await(()->MainActivity.Probe.running&&MainActivity.Probe.staticDone,180000,"second capture static pass");
             File partial=MainActivity.latestSession(c.getFilesDir());require(partial!=null&&!partial.equals(dir),"new session pointer");
@@ -81,7 +87,7 @@ public class ProbeSmoke extends Instrumentation {
             await(()->!MainActivity.Probe.running&&!MainActivity.Probe.quiescing,30000,"interrupted service quiescence");
             require(!MainActivity.report(partial).exists(),"interruption should not create normal report");
             verify(MainActivity.pack(partial,true),false);
-            out.putString("stream","\nSMOKE_PASS API="+Build.VERSION.SDK_INT+" install/start/background/markers/zip/digests/export/recovery\n");
+            out.putString("stream","\nSMOKE_PASS API="+Build.VERSION.SDK_INT+" install/start/background/markers/zip/digests/export/recovery path="+out.getString("exportPath")+"\n");
             finish(Activity.RESULT_OK,out);
         }catch(Throwable e){out.putString("stream","\nSMOKE_FAIL "+android.util.Log.getStackTraceString(e)+"\n");finish(Activity.RESULT_CANCELED,out);}
     }
