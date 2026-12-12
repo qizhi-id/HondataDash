@@ -21,7 +21,7 @@ public class MainActivity extends Activity {
     static final Charset UTF8=Charset.forName("UTF-8");
     static final long MIB=1024L*1024L;
     static final String[] STAGES={"原厂导航","达芬奇动态仪表","CarPlay＋达芬奇","CarPlay＋原厂仪表","其他"};
-    private TextView status; private CheckBox root,apks; private boolean exporting;
+    private TextView status; private CheckBox root,apks; private static volatile boolean exporting;
     private final Handler ui=new Handler();
     private final Runnable refresh=new Runnable(){public void run(){
         File latest=latestSession(getFilesDir());
@@ -62,7 +62,7 @@ public class MainActivity extends Activity {
     private void chooseExport(){
         if(!canExport())return;if(Build.VERSION.SDK_INT<19){exportDownloads();return;}
         Intent i=new Intent("android.intent.action.CREATE_DOCUMENT").addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip").putExtra(Intent.EXTRA_TITLE,"ClusterProbe-R03-"+System.currentTimeMillis()+".zip");
-        try{startActivityForResult(i,10);}catch(Exception e){exportDownloads();}
+        try{startActivityForResult(i,10);}catch(Exception e){if(Build.VERSION.SDK_INT<29)exportDownloads();else toast("系统未提供文件保存器，原始数据已保留");}
     }
     @Override protected void onActivityResult(int req,int result,Intent data){
         super.onActivityResult(req,result,data);if(req!=10||result!=RESULT_OK||data==null||data.getData()==null||!canExport())return;
@@ -96,7 +96,11 @@ public class MainActivity extends Activity {
     }
     private void toast(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
     static File latestSession(File parent){
-        File[] files=parent.listFiles();File best=null;if(files!=null)for(File f:files)if(f.isDirectory()&&f.getName().startsWith("session-")&&(best==null||f.getName().compareTo(best.getName())>0))best=f;return best;
+        File pointer=new File(parent,"latest-session.txt");
+        if(pointer.isFile())try(BufferedReader reader=new BufferedReader(new InputStreamReader(new FileInputStream(pointer),UTF8))){
+            String name=reader.readLine();if(name!=null&&name.matches("session-[0-9]+")){File d=new File(parent,name);if(d.isDirectory())return d;}
+        }catch(IOException ignored){}
+        File[] files=parent.listFiles();File best=null;if(files!=null)for(File f:files)if(f.isDirectory()&&f.getName().startsWith("session-")&&(best==null||f.lastModified()>best.lastModified()))best=f;return best;
     }
     static File report(File dir){return new File(dir.getParentFile(),"ClusterProbe-R03-"+dir.getName()+".zip");}
     static long copy(InputStream in,OutputStream out,long max)throws IOException{
@@ -164,6 +168,7 @@ public class MainActivity extends Activity {
                 try{
                     notification();
                     dir=new File(getFilesDir(),"session-"+System.currentTimeMillis());if(!dir.mkdirs())throw new IOException("mkdir failed");
+                    writeFile(new File(getFilesDir(),"latest-session.txt"),dir.getName()+"\n");
                     write("README.txt","R03 diagnostic only. No network, CAN, display ownership, or system changes. All times wall ms and elapsed ms. Denied/unsupported/empty/truncated are not evidence of absence.\n");
                     event("start SDK="+Build.VERSION.SDK_INT);
                     if(dir.getUsableSpace()<16*MIB)event("WARNING low storage: "+dir.getUsableSpace());
@@ -178,6 +183,7 @@ public class MainActivity extends Activity {
                 marked.add(s);long when=SystemClock.elapsedRealtime();event("marker-request "+s+" elapsed="+when);
                 dynamic.execute(()->snapshot("marker "+s+" requested="+when,true));
             }else if("stop".equals(a)&&running&&!finishing&&dynamic!=null){finish();}
+            else if(!running){stopSelf(id);}
             return START_NOT_STICKY;
         }
         private void notification(){
@@ -211,6 +217,7 @@ public class MainActivity extends Activity {
                 write("window_displays.txt",filter(read("dumpsys window displays",5000),DISPLAY,1000));
                 write("active_services_filtered.txt",filter(read("dumpsys activity services",5000),DISPLAY,1200));
                 inventory();
+                if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("static capture interrupted");
                 write("static-complete.txt","Static pass finished. See inventory and command exit/coverage records.\n");
             }catch(Exception e){event("static failed "+e);write("static-error.txt",e.toString());}
             finally{staticDone=true;readyTime=SystemClock.elapsedRealtime();event("static finished");if(!finishing)state="静态采集结束；现在依次切换四种工况";}
@@ -233,7 +240,7 @@ public class MainActivity extends Activity {
                     if(detail.receivers!=null)for(ActivityInfo x:detail.receivers)s.append("receiver ").append(x.name).append(" exported=").append(x.exported).append(" permission=").append(x.permission).append("\n");
                     if(detail.providers!=null)for(ProviderInfo x:detail.providers)s.append("provider ").append(x.name).append(" authority=").append(x.authority).append(" exported=").append(x.exported).append("\n");
                     write("packages/"+name+".txt",s.toString());
-                    if(CANDIDATE.matcher(name+" "+label+" "+s).find())candidates.add(p);
+                    if(CANDIDATE.matcher(name+" "+label+" "+s).find()||(sys&&isVendorPackage(name)))candidates.add(p);
                 }catch(Exception e){event("package metadata failed "+p.packageName+" "+e);}
             }
             write("packages_inventory.txt",all.toString());event("packages="+packages.size()+" candidates="+candidates.size());
@@ -250,6 +257,9 @@ public class MainActivity extends Activity {
                     catch(Exception e){dst.delete();event("APK copy failed "+p.packageName+" "+e);}
                 }
             }
+        }
+        private boolean isVendorPackage(String name){
+            return !name.equals("android")&&!name.startsWith("com.android.")&&!name.startsWith("com.google.")&&!name.startsWith("com.qualcomm.")&&!name.startsWith("com.mediatek.");
         }
         private int priority(PackageInfo p){
             String n=p.packageName.toLowerCase(Locale.US);if(n.contains("davinci")||n.contains("dfq")||n.contains("honda")||n.contains("caska")||n.contains("cluster"))return 3;
@@ -293,6 +303,7 @@ public class MainActivity extends Activity {
         }
         private void capture(String name,String cmd,boolean sanitize){String out=read(cmd,5000);write(name+".txt",sanitize?filter(out,null,2000):out);}
         private String command(String cmd,boolean privileged,long timeout){
+            if(Thread.currentThread().isInterrupted())return "ERROR interrupted\n";
             final ByteArrayOutputStream bytes=new ByteArrayOutputStream();final boolean[] truncated={false};java.lang.Process p=null;
             try{
                 p=new ProcessBuilder(privileged?new String[]{"su","-c",cmd}:new String[]{"/system/bin/sh","-c",cmd}).redirectErrorStream(true).start();
@@ -332,7 +343,7 @@ public class MainActivity extends Activity {
                     write("capture-complete.txt","Collection ended normally; individual files may contain permission or compatibility failures.\n");
                     File dst=pack(dir,false);state="报告完成："+dst.getName()+" ("+(dst.length()/1024)+" KiB)";
                 }catch(Exception e){event("finish failed "+e);state="整理失败，可恢复原始数据："+e;}
-                finally{running=false;stopForeground(true);stopSelf();dynamic.shutdown();}
+                finally{stopForeground(true);stopSelf();dynamic.shutdown();}
             });
         }
         @Override public void onDestroy(){
