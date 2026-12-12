@@ -6,6 +6,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: cluster-probe-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -19,17 +22,73 @@ jobs:
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' | sort -V | tail -1)
           test -x "$SDKMANAGER"
           "$SDKMANAGER" 'platforms;android-33' 'build-tools;34.0.0'
-      - run: bash gradlew -p cluster-probe assembleDebug
+      - run: bash gradlew -p cluster-probe assembleDebug assembleDebugAndroidTest lintDebug
       - run: |
           APK=$(find cluster-probe/build/outputs/apk/debug -name '*.apk' | head -1)
-          test -n "$APK"
+          TEST=$(find cluster-probe/build/outputs/apk/androidTest/debug -name '*.apk' | head -1)
+          test -n "$APK" && test -n "$TEST"
           mkdir -p delivery
-          cp "$APK" delivery/HondataDash-ClusterProbe-R02.apk
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --min-sdk-version 17 --verbose delivery/HondataDash-ClusterProbe-R02.apk
-          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" | grep -E "package:|sdkVersion:|targetSdkVersion:"
+          cp "$APK" delivery/HondataDash-ClusterProbe-R03.apk
+          cp "$TEST" delivery/ClusterProbe-SmokeTest.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --min-sdk-version 17 --verbose delivery/HondataDash-ClusterProbe-R03.apk | tee delivery/signature.txt
+          grep -F 'Verified using v1 scheme (JAR signing): true' delivery/signature.txt
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" | tee delivery/badging.txt
+          grep -F "sdkVersion:'17'" delivery/badging.txt
           test "$(unzip -Z1 "$APK" | grep -Ec '^classes[0-9]*[.]dex$')" = 1
           (cd delivery && sha256sum *.apk > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: HondataDash-ClusterProbe-R02
+          name: ClusterProbe-R03-build-candidate
           path: delivery/
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [17, 25]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ClusterProbe-R03-build-candidate
+          path: delivery
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: default
+          arch: x86
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
+          script: |
+            adb shell getprop ro.build.version.sdk
+            adb install -r delivery/HondataDash-ClusterProbe-R03.apk
+            adb install -r delivery/ClusterProbe-SmokeTest.apk
+            if [ "${{ matrix.api }}" -ge 23 ]; then adb shell pm grant io.github.qizhi.clusterprobe android.permission.WRITE_EXTERNAL_STORAGE; fi
+            adb shell am instrument -w io.github.qizhi.clusterprobe.test/io.github.qizhi.clusterprobe.ProbeSmoke | tee smoke-result.txt
+            grep -F "SMOKE_PASS API=${{ matrix.api }}" smoke-result.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-api-${{ matrix.api }}
+          path: smoke-result.txt
+  delivery:
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ClusterProbe-R03-build-candidate
+          path: delivery
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HondataDash-ClusterProbe-R03-validated
+          path: |
+            delivery/HondataDash-ClusterProbe-R03.apk
+            delivery/SHA256SUMS.txt
+            delivery/signature.txt
+            delivery/badging.txt
