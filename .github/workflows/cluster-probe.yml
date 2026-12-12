@@ -15,8 +15,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
-      - run: sdkmanager 'platforms;android-33' 'build-tools;34.0.0'
+      - run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' | sort -V | tail -1)
+          test -x "$SDKMANAGER"
+          "$SDKMANAGER" 'platforms;android-33' 'build-tools;34.0.0'
       - run: bash gradlew -p cluster-probe assembleDebug
       - run: |
           APK=$(find cluster-probe/build/outputs/apk/debug -name '*.apk' | head -1)
