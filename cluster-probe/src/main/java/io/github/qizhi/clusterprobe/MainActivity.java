@@ -23,6 +23,7 @@ public class MainActivity extends Activity {
     static final long MIB=1024L*1024L;
     static final String[] STAGES={"原厂导航","达芬奇动态仪表","CarPlay＋达芬奇","CarPlay＋原厂仪表"};
     private TextView status, progressText, device;
+    private ScrollView scroll;
     private ProgressBar progressBar;
     private CheckBox root, apks;
     private Button startButton, stopButton, markButton, skipButton;
@@ -48,6 +49,7 @@ public class MainActivity extends Activity {
         if(shown==s)return;
         if(shown==null||shown.step!=s.step)device.setText("ClusterProbe R04    Android "+Build.VERSION.RELEASE+
                 " / API "+Build.VERSION.SDK_INT+"    内部可用 "+amount(getFilesDir().getUsableSpace()));
+        if(shown!=null&&shown.step!=s.step&&!s.busy())scroll.scrollTo(0,0);
         shown=s;
         progressText.setText(s.message+(s.percent<0?"":"   "+s.percent+"%"));
         progressBar.setVisibility(s.busy()||s.percent>=0?android.view.View.VISIBLE:android.view.View.GONE);
@@ -72,7 +74,7 @@ public class MainActivity extends Activity {
         progressText=label(page,"",17);progressText.setMaxLines(2);
         progressBar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);page.addView(progressBar,new LinearLayout.LayoutParams(-1,-2));
-        ScrollView scroll=new ScrollView(this);
+        scroll=new ScrollView(this);
         page.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout body=new LinearLayout(this); body.setOrientation(LinearLayout.VERTICAL);scroll.addView(body);
         status=label(body,"",15);status.setTextIsSelectable(true);
@@ -226,6 +228,10 @@ public class MainActivity extends Activity {
         },"probe-export").start();
     }
     private static String saveDocument(ContentResolver resolver,android.net.Uri uri,File src,String expected)throws Exception{
+        // Only fill an empty file returned by CREATE_DOCUMENT. A provider may ignore the title.
+        try(ParcelFileDescriptor empty=resolver.openFileDescriptor(uri,"r")){
+            if(empty==null||empty.getStatSize()!=0)throw new IOException("无法确认是空白新文件，请新建文件或改用直接保存");
+        }
         ParcelFileDescriptor pfd=resolver.openFileDescriptor(uri,"w");
         if(pfd==null)throw new IOException("保存位置不可写");
         try(FileOutputStream out=new ParcelFileDescriptor.AutoCloseOutputStream(pfd);InputStream in=new FileInputStream(src)){
@@ -471,7 +477,10 @@ public class MainActivity extends Activity {
                     if(detail.providers!=null)for(ProviderInfo x:detail.providers)s.append("provider ").append(x.name).append(" authority=").append(x.authority).append(" exported=").append(x.exported).append("\n");
                     write("packages/"+name+".txt",s.toString());
                     if(name.equals(getPackageName())||name.equals("io.github.qizhi.clusterprobe"))continue;
-                    boolean match=CANDIDATE.matcher(name+" "+label+" "+s).find();if(match||(sys&&isVendorPackage(name))){candidates.add(p);scores.put(name,match?Math.max(2,priority(p)):0);}
+                    boolean match=CANDIDATE.matcher(name+" "+label+" "+s).find();
+                    boolean vendorDisplay=sys&&isVendorPackage(name)&&DISPLAY.matcher(s).find();
+                    if(match||vendorDisplay){candidates.add(p);scores.put(name,match?Math.max(2,priority(p)):0);}
+                    else if(copyApks&&sys&&isVendorPackage(name))event("OEM APK excluded: no vehicle or display metadata "+name);
                 }catch(Exception e){limit("部分应用元数据受限");event("package metadata failed "+p.packageName+" "+e);}
             }
             write("packages_inventory.txt",all.toString());event("packages="+packages.size()+" candidates="+candidates.size());
@@ -490,18 +499,24 @@ public class MainActivity extends Activity {
                     long limit=Math.min(left,Math.max(0,(dir.getUsableSpace()-48*MIB)/2));
                     if(limit<=0||src.length()>limit){skipApk("APK budget/storage skip "+p.packageName+" "+idx+" bytes="+src.length());continue;}
                     if(!normal&&!useRoot){skipApk("APK unreadable "+p.packageName+" "+idx);continue;}
+                    // Never include a half-written APK when recovering a killed process.
+                    File staging=null;
                     try{
                         dst.getParentFile().mkdirs();long size;
+                        staging=File.createTempFile("apk-", ".part",getCacheDir());
                         if(normal){
                             long original=src.length();
-                            try(InputStream in=new FileInputStream(src);OutputStream out=new FileOutputStream(dst)){size=copy(in,out,limit);}
+                            try(InputStream in=new FileInputStream(src);OutputStream out=new FileOutputStream(staging)){size=copy(in,out,limit);}
                             if(size!=original||size!=src.length())throw new IOException("APK changed while reading");
                         }
-                        else size=rootCopyApk(src,dst,limit);
-                        try(ZipFile z=new ZipFile(dst)){if(z.getEntry("AndroidManifest.xml")==null)throw new IOException("not an APK");}
+                        else size=rootCopyApk(src,staging,limit);
+                        try(ZipFile z=new ZipFile(staging)){if(z.getEntry("AndroidManifest.xml")==null)throw new IOException("not an APK");}
+                        if(!staging.renameTo(dst))throw new IOException("APK rename failed");
                         apkCount++;left-=size;event("APK exported "+p.packageName+" index="+idx+" bytes="+size+" root="+(!normal));
-                    }catch(Exception e){if(dst.exists()&&!dst.delete())throw new IllegalStateException("Cannot remove incomplete APK",e);
-                        skipApk("APK copy failed "+p.packageName+" index="+idx+" "+e);}
+                    }catch(InterruptedException e){
+                        Thread.currentThread().interrupt();skipApk("APK copy interrupted "+p.packageName+" index="+idx);
+                    }catch(Exception e){skipApk("APK copy failed "+p.packageName+" index="+idx+" "+e);}
+                    finally{if(staging!=null&&staging.exists()&&!staging.delete())event("APK cache cleanup failed");}
                 }
             }
         }
@@ -510,8 +525,12 @@ public class MainActivity extends Activity {
             // Only PackageManager-reported APK paths, no arbitrary files or privileged writes.
             String path=src.getAbsolutePath();
             if(!path.matches("^/(system|vendor|data/app|product|oem|mnt/asec|system_ext|custom)/[A-Za-z0-9_./@+=,-]+[.]apk$")||path.contains("/../")||!useRoot)throw new IOException("unsupported APK source path");
-            java.lang.Process p=new ProcessBuilder("su","-c","cat '"+path+"' 2>/dev/null").start();
-            FutureTask<Long> task=new FutureTask<>(()->{try(InputStream in=p.getInputStream();OutputStream out=new FileOutputStream(dst)){return copy(in,out,limit);}});
+            // Pre-open the isolated cache file. A timed-out worker cannot reopen it or touch the session.
+            final OutputStream sink=new FileOutputStream(dst);
+            final java.lang.Process p;
+            try{p=new ProcessBuilder("su","-c","cat '"+path+"' 2>/dev/null").start();}
+            catch(IOException|RuntimeException e){sink.close();throw e;}
+            FutureTask<Long> task=new FutureTask<>(()->{try(InputStream in=p.getInputStream()){return copy(in,sink,limit);}});
             Thread worker=new Thread(task);worker.setDaemon(true);worker.start();
             try{
                 long size=task.get(60,TimeUnit.SECONDS);
@@ -522,9 +541,9 @@ public class MainActivity extends Activity {
             }finally{
                 task.cancel(true);p.destroy();
                 try{p.getInputStream().close();}catch(IOException ignored){}
-                boolean interrupted=Thread.interrupted();
-                while(worker.isAlive())try{worker.join();}catch(InterruptedException e){interrupted=true;}
-                if(interrupted)Thread.currentThread().interrupt();
+                sink.close();
+                worker.join(1500);
+                if(worker.isAlive())throw new IOException("Root APK reader timed out");
             }
         }
         private boolean isVendorPackage(String name){

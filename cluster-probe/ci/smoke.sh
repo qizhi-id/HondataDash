@@ -32,6 +32,9 @@ timeout 25m adb shell am instrument -w -r \
   io.github.qizhi.clusterprobe.r04.test/io.github.qizhi.clusterprobe.ProbeSmoke \
   > evidence/smoke-result.txt 2>&1
 python3 cluster-probe/ci/verify_export.py "$PROBE_API"
+for name in home packing saved; do
+  adb pull "/sdcard/Android/data/io.github.qizhi.clusterprobe.r04/files/$name.png" "evidence/$name.png"
+done
 python3 -m zipfile -t transfer/report.zip > evidence/python-zipfile.txt
 unzip -t transfer/report.zip > evidence/unzip-test.txt
 cp transfer/verified.json evidence/

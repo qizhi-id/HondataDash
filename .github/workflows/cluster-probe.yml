@@ -106,6 +106,11 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
           pre-emulator-launch-script: bash cluster-probe/ci/smoke.sh configure
           script: bash cluster-probe/ci/smoke.sh run
+      - name: Reopen exported report after a FAT32 loopback remount
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash cluster-probe/ci/verify_volume.sh | tee evidence/fat32.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

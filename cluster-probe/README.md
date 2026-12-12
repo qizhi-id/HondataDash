@@ -28,4 +28,4 @@
 - 独立验证单卷 ZIP 的本地文件头、中央目录、EOCD、CRC、SHA256、清单和覆盖状态。直接保存时检查目标卷与空间，独占创建 .part、文件同步、复读与校验、改名、目录同步，再复读最终文件。优先识别 /mnt/usbdrive1。API 21 起验证目录描述符并 fsync，旧系统或目录操作不受支持时检查 sync 命令退出码和超时。U 盘故障原因不能只凭原来的 0 字节现象确定。
 - 从仓库根目录执行 `bash gradlew -p cluster-probe assembleDebug assembleDebugAndroidTest lintDebug`。JDK 17，Gradle 8.7，AGP 8.5.2，compileSdk 33，minSdk 17，targetSdk 28，单 DEX，V1/V2 签名。仅为独立诊断构建，不用于正式应用发布。
 - 分支工作流校验候选 SHA256，在 API 17 和 25 同包安装，模拟后台四次标记、Activity 重建、停止整理、32/112 MiB 随机数据与 300 个小文件、重复保存、APK 开关、已有 Root 请求和中断恢复。独立夹具覆盖结构损坏、哈希不符、空间不足、拔盘、写入/同步/改名失败、重名和清理。工况在模拟器中只测流程，时间缩短。
-- 验收只从模拟器真实公共 Download 拉取未含 APK 的报告。Linux 用 Python zipfile、unzip 和逐项 SHA256 验证，Windows 用 Expand-Archive 解压核对清单、字节和 SHA256。模拟外部存储、故障注入不等于真实车机的 USB、FAT/exFAT、Root、厂商显示服务或 CarPlay。仍须停车实测。
+- 验收只从模拟器真实公共 Download 拉取未含 APK 的报告。Linux 用 Python zipfile、unzip 和逐项 SHA256 验证，并在新建的 FAT32 镜像中复制、同步、卸载后只读重挂并比对每个字节。Windows 用 Expand-Archive 解压核对清单、字节和 SHA256。模拟外部存储、主机虚拟卷、故障注入均无法复现实车 USB 介质、Root、厂商显示服务或 CarPlay。仍须停车实测。

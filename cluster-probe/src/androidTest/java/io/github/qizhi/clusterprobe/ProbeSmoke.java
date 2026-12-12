@@ -115,6 +115,21 @@ public class ProbeSmoke extends Instrumentation {
         require(Session.current.destination.contains(hash),"missing displayed digest");
         return dst;
     }
+    private void captureUi(String name)throws Exception{
+        // Diagnostic evidence from the emulator's own Activity only.
+        final android.graphics.Bitmap[] shot=new android.graphics.Bitmap[1];
+        runOnMainSync(()->{
+            View view=resumed.getWindow().getDecorView();
+            shot[0]=android.graphics.Bitmap.createBitmap(view.getWidth(),view.getHeight(),android.graphics.Bitmap.Config.ARGB_8888);
+            view.draw(new android.graphics.Canvas(shot[0]));
+        });
+        File sandbox=getTargetContext().getExternalFilesDir(null);
+        require(sandbox!=null,"screenshot directory");
+        File file=new File(sandbox,name+".png");
+        try(FileOutputStream output=new FileOutputStream(file)){
+            require(shot[0].compress(android.graphics.Bitmap.CompressFormat.PNG,100,output),"screenshot");
+        }finally{shot[0].recycle();}
+    }
     @Override public void onStart(){
         Bundle out=new Bundle();
         try{
@@ -122,6 +137,7 @@ public class ProbeSmoke extends Instrumentation {
             Intent launch=new Intent(c,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             MainActivity first=(MainActivity)startActivitySync(launch);waitForIdleSync();
             require(!enabled(DOWNLOAD)&&!enabled(STOP),"enabled before capture");
+            captureUi("home");
             runOnMainSync(()->{first.startProbe(false,false);first.startProbe(true,true);});
             step(Step.COLLECTING,180);
             require(!enabled(DOWNLOAD)&&!enabled(START),"enabled during capture");
@@ -145,6 +161,7 @@ public class ProbeSmoke extends Instrumentation {
             fixture(dir,Build.VERSION.SDK_INT==25?112:32);
             click(REBUILD);
             require(!enabled(DOWNLOAD)&&!enabled(START)&&!enabled(REBUILD),"buttons active during packing");
+            captureUi("packing");
             monitor(false); verify(report,true);
             click(USB);
             step(Step.ERROR,180);
@@ -153,6 +170,8 @@ public class ProbeSmoke extends Instrumentation {
             require(!enabled(START)&&!enabled(STOP)&&!enabled(DOWNLOAD)&&!enabled(USB),"buttons active during save");
             monitor(true);
             File downloads=publicExport(report);
+            await(()->enabled(DOWNLOAD),5000,"saved report controls");
+            captureUi("saved");
             require(downloads.getName().equals(report.getName()),"unexpected file name");
             verify(downloads,true);
             String hash=MainActivity.digest(downloads);
