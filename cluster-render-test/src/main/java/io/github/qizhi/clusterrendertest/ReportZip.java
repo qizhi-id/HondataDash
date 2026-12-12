@@ -93,20 +93,43 @@ final class ReportZip {
         return text.toString();
     }
 
-    private static Counts tally(File timeline) throws IOException {
-        check(timeline.isFile() && timeline.length() > 0, "Missing timeline.txt");
+    private interface Files {
+        InputStream open(String name) throws IOException;
+    }
+
+    // A process can die between session_end and the write of sessions/NNN-....txt.
+    // Check both sources before claiming completeness, and repeat the same check on the ZIP.
+    private static Counts tally(Files files, Collection<String> names) throws IOException {
         Counts counts = new Counts();
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(timeline), UTF8))) {
+        Map<String, Map<String, String>> ended = new HashMap<>();
+        String open = null, duration = null;
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(files.open(TIMELINE), UTF8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 String[] token = line.split(" ");
-                if (token.length < 3) continue;
-                if (token[2].equals("session_begin")) counts.begun++;
+                if (token.length < 3) { counts.incomplete = true; continue; }
+                if (token[2].equals("session_begin")) {
+                    counts.begun++;
+                    Map<String, String> begin = fields(token);
+                    open = begin.get("n");
+                    duration = begin.get("duration");
+                    if (!String.valueOf(counts.begun).equals(open)) counts.incomplete = true;
+                }
                 else if (token[2].equals("session_rendering")) counts.rendering++;
                 else if (token[2].equals("session_end")) {
+                    Map<String, String> end = fields(token);
+                    String outcome = end.get("outcome");
+                    if (open == null || !open.equals(end.get("n")) || outcome == null || outcome.isEmpty()) {
+                        counts.incomplete = true;
+                        continue;
+                    }
+                    end.put("limit_s", duration);
+                    ended.put(open, end);
+                    open = null;
                     counts.ended++;
-                    String outcome = fields(token).get("outcome");
-                    count(counts.outcomes, outcome == null ? "UNKNOWN" : outcome);
+                    count(counts.outcomes, outcome);
+                } else if (token[2].equals("session_file_error")) {
+                    counts.incomplete = true;
                 } else if (token[2].equals("presentation_show")) {
                     Map<String, String> fields = fields(token);
                     String mode = fields.get("mode"), result = fields.get("result");
@@ -116,22 +139,46 @@ final class ReportZip {
                 }
             }
         }
+        for (String name : names) {
+            if (!name.startsWith("sessions/")) continue;
+            if (!name.matches("sessions/[0-9]{3,9}-[0-9]+[.]txt")) {
+                counts.incomplete = true;
+                continue;
+            }
+            String index = String.valueOf(Integer.parseInt(name.substring(9, name.indexOf('-'))));
+            Map<String, String> expected = ended.remove(index);
+            Map<String, String> actual = new HashMap<>();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(files.open(name), UTF8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    int eq = line.indexOf('=');
+                    if (eq <= 0 || actual.put(line.substring(0, eq), line.substring(eq + 1)) != null)
+                        counts.incomplete = true;
+                }
+            }
+            if (expected == null || !index.equals(actual.get("index"))) {
+                counts.incomplete = true;
+                continue;
+            }
+            for (String key : new String[]{"outcome", "mode", "display", "frames", "total_ms", "render_ms", "limit_s"}) {
+                if (expected.get(key) == null || !expected.get(key).equals(actual.get(key))) counts.incomplete = true;
+            }
+        }
+        if (counts.begun == 0 || !ended.isEmpty()) counts.incomplete = true;
         return counts;
     }
 
     static final class Counts {
         int begun, ended, rendering;
+        boolean incomplete;
         final Map<String, Integer> outcomes = new HashMap<>();
         final Map<String, Integer> independent = new HashMap<>(), activity = new HashMap<>(), other = new HashMap<>();
     }
 
-    /** A pack always closes the report. Interrupted sessions are counted, never hidden. */
-    private static void writeSummary(File dir) throws IOException {
-        Counts counts = tally(new File(dir, TIMELINE));
+    private static String summary(Counts counts) {
         int interrupted = counts.begun - counts.ended;
-        check(interrupted >= 0, "Timeline has more session ends than begins");
         StringBuilder summary = new StringBuilder();
-        summary.append("version=R01\nstatus=").append(interrupted == 0 ? "COMPLETE" : "PARTIAL")
+        summary.append("version=R01\nstatus=").append(interrupted == 0 && !counts.incomplete ? "COMPLETE" : "PARTIAL")
                 .append("\nsessions=").append(counts.begun)
                 .append("\ninterrupted_sessions=").append(interrupted)
                 .append("\nreached_rendering=").append(counts.rendering)
@@ -139,12 +186,28 @@ final class ReportZip {
                 .append("\nindependent_window=").append(counts(counts.independent))
                 .append("\nactivity_window=").append(counts(counts.activity));
         if (!counts.other.isEmpty()) summary.append("\nunclassified_window=").append(counts(counts.other));
-        summary.append("\nsummary=会话 ").append(counts.begun).append(" 个 · 中断 ").append(interrupted)
+        if (counts.incomplete) summary.append("\nsession_records=incomplete");
+        summary.append("\nsummary=");
+        if (counts.incomplete) summary.append("会话记录缺失或不一致 · ");
+        summary.append("会话 ").append(counts.begun).append(" 个 · 中断 ").append(interrupted)
                 .append(" 个 · 进入渲染 ").append(counts.rendering).append(" 个 · 服务独立窗口 ")
                 .append(counts(counts.independent)).append(" · 前台界面窗口 ").append(counts(counts.activity))
                 .append("\nRENDERING proves surface attachment and drawing only. It does not prove ")
                 .append("what the physical cluster showed, window order or ownership.\n");
-        writeFile(new File(dir, SUMMARY), summary.toString());
+        return summary.toString();
+    }
+
+    private static void writeSummary(File dir) throws IOException {
+        File timeline = new File(dir, TIMELINE);
+        check(timeline.isFile() && timeline.length() > 0, "Missing timeline.txt");
+        File folder = new File(dir, "sessions");
+        List<String> names = new ArrayList<>();
+        if (folder.isDirectory()) {
+            String[] sessions = folder.list();
+            check(sessions != null, "Cannot enumerate sessions");
+            for (String name : sessions) names.add("sessions/" + name);
+        }
+        writeFile(new File(dir, SUMMARY), summary(tally(name -> new FileInputStream(new File(dir, name)), names)));
         writeFile(new File(dir, FINISHED), "version=R01\n");
     }
 
@@ -401,21 +464,16 @@ final class ReportZip {
     private static void checkSummary(ZipFile zip, Set<String> names) throws IOException {
         ZipEntry entry = zip.getEntry(SUMMARY);
         check(entry.getSize() > 0 && entry.getSize() <= MIB, "Invalid report summary size");
-        String status = null, sessions = null;
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(zip.getInputStream(entry), UTF8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (line.startsWith("status=")) {
-                    check(status == null, "Ambiguous report status");
-                    status = line;
-                } else if (line.startsWith("sessions=")) {
-                    check(sessions == null, "Ambiguous session count");
-                    sessions = line;
-                }
-            }
+        check(names.contains(FINISHED) && zip.getEntry(TIMELINE).getSize() > 0, "Missing completion records");
+        Files files = name -> zip.getInputStream(zip.getEntry(name));
+        String expected = summary(tally(files, names));
+        try (InputStream in = files.open(SUMMARY); ByteArrayOutputStream text = new ByteArrayOutputStream()) {
+            copy(in, text, MIB);
+            check(expected.equals(new String(text.toByteArray(), UTF8)), "Report summary disagrees with records");
         }
-        check(names.contains(FINISHED) && ("status=COMPLETE".equals(status) || "status=PARTIAL".equals(status))
-                && sessions != null && sessions.substring(9).matches("0|[1-9][0-9]{0,8}"),
-                "Missing or inconsistent report status");
+        try (InputStream in = files.open(FINISHED); ByteArrayOutputStream text = new ByteArrayOutputStream()) {
+            copy(in, text, 32);
+            check("version=R01\n".equals(new String(text.toByteArray(), UTF8)), "Invalid completion marker");
+        }
     }
 }

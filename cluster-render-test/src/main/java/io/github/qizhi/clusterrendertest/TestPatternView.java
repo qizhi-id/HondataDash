@@ -26,10 +26,11 @@ final class TestPatternView extends View {
     private final Events events;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Calendar calendar = Calendar.getInstance();
+    private boolean stopped;
     private final Runnable again = new Runnable() {
         @Override
         public void run() {
-            invalidate();
+            if (attached && !stopped) invalidate();
         }
     };
 
@@ -48,9 +49,15 @@ final class TestPatternView extends View {
 
     @Override
     protected void onDetachedFromWindow() {
-        events.event("presentation_detach", "draws", draws);
+        stopDrawing();
         attached = false;
+        events.event("presentation_detach", "draws", draws);
         super.onDetachedFromWindow();
+    }
+
+    void stopDrawing() {
+        stopped = true;
+        removeCallbacks(again);
     }
 
     @Override
@@ -61,6 +68,7 @@ final class TestPatternView extends View {
 
     @Override
     protected void onDraw(Canvas canvas) {
+        if (stopped) return;
         int width = getWidth(), height = getHeight();
         if (width <= 0 || height <= 0) return;
         long now = SystemClock.elapsedRealtime();
@@ -74,7 +82,10 @@ final class TestPatternView extends View {
         }
         draw(canvas, width, height);
         // About one frame per second is enough for a parked test and keeps the cost low.
-        if (attached) postDelayed(again, REDRAW_MS);
+        if (attached && !stopped) {
+            removeCallbacks(again);
+            postDelayed(again, REDRAW_MS);
+        }
     }
 
     private void draw(Canvas canvas, int w, int h) {

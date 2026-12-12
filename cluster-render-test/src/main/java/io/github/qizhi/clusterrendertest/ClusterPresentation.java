@@ -27,7 +27,10 @@ final class ClusterPresentation extends Presentation implements TestPatternView.
         }
 
         /** Attached, drawn at a real size and accepted by the window manager. Not: visible on glass. */
-        boolean drawn() { return attached && token && draws > 0 && width > 0 && height > 0; }
+        boolean drawn() {
+            return attached && token && showing && visibility == View.VISIBLE
+                    && draws > 0 && width > 0 && height > 0;
+        }
 
         String describe() {
             return "attached=" + attached + " token=" + token + " showing=" + showing
@@ -40,7 +43,7 @@ final class ClusterPresentation extends Presentation implements TestPatternView.
     final String mode;
     final int displayId;
     final TestPatternView view;
-    private boolean attempted, shown, released;
+    private boolean attempted, started, shown;
 
     ClusterPresentation(Context outer, Display display, String mode) {
         super(outer, display);
@@ -59,6 +62,7 @@ final class ClusterPresentation extends Presentation implements TestPatternView.
 
     @Override
     protected void onStart() {
+        started = true;
         super.onStart();
         Timeline.log("presentation_onstart", "mode", mode, "display", displayId);
     }
@@ -66,6 +70,7 @@ final class ClusterPresentation extends Presentation implements TestPatternView.
     @Override
     protected void onStop() {
         super.onStop();
+        started = false;
         Timeline.log("presentation_onstop", "mode", mode, "display", displayId);
     }
 
@@ -83,6 +88,7 @@ final class ClusterPresentation extends Presentation implements TestPatternView.
 
     @Override
     public void event(String name, Object... pairs) {
+        if ("presentation_detach".equals(name)) ClusterRenderService.detachedCount++;
         Object[] all = new Object[pairs.length + 4];
         all[0] = "mode";
         all[1] = mode;
@@ -101,21 +107,24 @@ final class ClusterPresentation extends Presentation implements TestPatternView.
                 decor.getWindowVisibility(), view.drawnWidth, view.drawnHeight);
     }
 
-    /** Removes the window, or the remains of a show() that the window manager rejected. */
-    void release() {
-        if (released) return;
-        released = true;
+    /** A dismissal request is not evidence that the window has detached. */
+    boolean release() {
+        view.stopDrawing();
+        if (!attempted) return true;
         try {
-            if (!attempted) return;
-            if (shown) {
-                cancel();
-            } else {
-                // show() failed after onStart() registered the framework's own display listener.
+            if (shown || view.attached) {
+                dismiss();
+            } else if (started) {
+                // show() failed after onStart() registered the framework's own listener.
                 onStop();
             }
+            Snapshot after = snapshot();
+            // A rejected show() can leave a visible decor that never had a window token.
+            return !started && !after.attached && !after.token && (!shown || !after.showing);
         } catch (RuntimeException failure) {
             Timeline.log("presentation_release_error", "mode", mode, "display", displayId,
                     "error", failure.getClass().getName());
+            return false;
         }
     }
 }

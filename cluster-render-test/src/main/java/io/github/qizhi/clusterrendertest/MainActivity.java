@@ -29,7 +29,8 @@ public class MainActivity extends Activity {
         +"A session that reached RENDERING had its window attached, drawn and accepted by the window manager."
         +" It does not prove what the physical cluster showed, window order, or coexistence with OEM warnings and CarPlay.\n"
         +"No personal data is collected. Review before sharing.\n";
-    private static final int ID_PARKED=1101,ID_DURATION=1102,ID_DISPLAY=1103;
+    static final int ID_PARKED=1101,ID_DURATION=1102,ID_DISPLAY=1103;
+    private static final String KEY_TARGET="target-id";
     private TextView status,progressText,device;
     private ScrollView scroll;
     private ProgressBar progressBar;
@@ -42,6 +43,12 @@ public class MainActivity extends Activity {
     private static boolean initialized;
     // Main thread only: the usable displays behind the target spinner.
     private List<Displays.Info> choices=new ArrayList<>();
+    private int unavailable=-1;
+    private final DisplayManager.DisplayListener inventoryListener=new DisplayManager.DisplayListener(){
+        public void onDisplayAdded(int id){refreshTargets();}
+        public void onDisplayRemoved(int id){refreshTargets();}
+        public void onDisplayChanged(int id){refreshTargets();}
+    };
     AlertDialog pendingDialog;
     // Main thread only: confirmations shown so far. Tests check that none opens without the acknowledgement.
     volatile int confirmations;
@@ -76,7 +83,7 @@ public class MainActivity extends Activity {
         stopButton.setEnabled(s.active());
         parked.setEnabled(!s.busy());duration.setEnabled(!s.busy());target.setEnabled(!s.busy());
         for(Button b:new Button[]{usbButton,downloadButton,pickerButton,appButton})b.setEnabled(s.canSave());
-        packButton.setEnabled(!s.busy()&&s.directory!=null);
+        packButton.setEnabled(!s.busy()&&s.directory!=null&&!ClusterRenderService.sessionOpen());
         status.setText((s.step==Step.ERROR?s.message+"\n":"")+s.summary+(s.destination.isEmpty()?"":"\n"+s.destination));
         status.setVisibility(status.length()==0?View.GONE:View.VISIBLE);
     }
@@ -103,6 +110,8 @@ public class MainActivity extends Activity {
         duration.setAdapter(lengths);duration.setSelection(2);
         row.addView(duration,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
         target=new Spinner(this);target.setId(ID_DISPLAY);
+        // Spinner normally restores a row number. That row can now belong to another display.
+        target.setSaveEnabled(false);
         row.addView(target,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,2));
         parked=new CheckBox(this);parked.setId(ID_PARKED);parked.setText("车辆已停放（驻车或拉手刹），仅在停车状态测试");body.addView(parked);
         row=row(body);
@@ -120,6 +129,7 @@ public class MainActivity extends Activity {
             +"多次测试追加到同一份报告，点“整理报告”后可保存。日志只含系统版本和显示器信息，不含个人数据。",14);
         if(!initialized){initialized=true;restoreLatest();}
         shown=null;render();
+        if(b!=null)refreshTargets(b.getInt(KEY_TARGET,-1));
     }
     private TextView label(LinearLayout parent,String text,int size){
         TextView t=new TextView(this);t.setTextSize(size);t.setText(text);parent.addView(t);return t;
@@ -130,25 +140,48 @@ public class MainActivity extends Activity {
         l.addView(b,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));return b;
     }
     /** Main thread. Rebuilds the target list and keeps the chosen display while it stays usable. */
-    private void refreshTargets(){
+    private void refreshTargets(){refreshTargets(selectedDisplay());}
+    private void refreshTargets(int keep){
         DisplayManager manager=(DisplayManager)getSystemService(DISPLAY_SERVICE);
-        choices=Displays.candidates(Displays.inventory(manager));
-        int keep=selectedDisplay();
-        String[] items=new String[choices.size()+1];
-        items[0]=AUTO;
-        for(int i=0;i<choices.size();i++)
-            items[i+1]="id="+choices.get(i).id+"  "+choices.get(i).name+"  "+choices.get(i).width+"x"+choices.get(i).height;
+        List<Displays.Info> fresh=Displays.candidates(Displays.inventory(manager));
+        List<String> items=new ArrayList<>();
+        items.add(AUTO);
+        int position=0;
+        for(Displays.Info info:fresh){
+            if(info.id==keep)position=items.size();
+            items.add("id="+info.id+"  "+info.name+"  "+info.width+"x"+info.height);
+        }
+        unavailable=-1;
+        if(keep>=0&&position==0){
+            unavailable=keep;position=items.size();
+            items.add("id="+keep+" 已断开，请重新选择");
+        }
+        choices=fresh;
+        boolean same=target.getCount()==items.size();
+        for(int i=0;same&&i<items.size();i++)same=items.get(i).equals(target.getItemAtPosition(i));
+        if(same){if(position!=target.getSelectedItemPosition())target.setSelection(position);return;}
         ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,items);
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         target.setAdapter(adapter);
-        for(int i=0;i<choices.size();i++)if(choices.get(i).id==keep)target.setSelection(i+1);
+        target.setSelection(position);
     }
-    private int selectedDisplay(){
+    int selectedDisplay(){
         int position=target.getSelectedItemPosition();
-        return position<=0||position>choices.size()?-1:choices.get(position-1).id;
+        return position<=0?-1:position>choices.size()?unavailable:choices.get(position-1).id;
     }
-    @Override protected void onStart(){super.onStart();ClusterRenderService.ownerStarted(this);}
-    @Override protected void onStop(){ClusterRenderService.ownerStopped(this);super.onStop();}
+    @Override protected void onSaveInstanceState(Bundle out){
+        out.putInt(KEY_TARGET,selectedDisplay());super.onSaveInstanceState(out);
+    }
+    @Override protected void onStart(){
+        super.onStart();ClusterRenderService.ownerStarted(this);
+        ((DisplayManager)getSystemService(DISPLAY_SERVICE)).registerDisplayListener(inventoryListener,ui);
+        refreshTargets();
+    }
+    @Override protected void onStop(){
+        ((DisplayManager)getSystemService(DISPLAY_SERVICE)).unregisterDisplayListener(inventoryListener);
+        if(pendingDialog!=null)pendingDialog.dismiss();
+        ClusterRenderService.ownerStopped(this);super.onStop();
+    }
     @Override protected void onResume(){super.onResume();Timeline.log("activity_resume");ui.post(refresh);}
     @Override protected void onPause(){Timeline.log("activity_pause");ui.removeCallbacks(refresh);super.onPause();}
     @Override protected void onDestroy(){if(pendingDialog!=null)pendingDialog.dismiss();super.onDestroy();}
@@ -156,14 +189,26 @@ public class MainActivity extends Activity {
     /** The parked acknowledgement is required before the Start button opens its confirmation. */
     void requestStart(){
         if(State.current.busy()||ClusterRenderService.sessionOpen())return;
+        if(pendingDialog!=null&&pendingDialog.isShowing())return;
         if(!parked.isChecked()){Toast.makeText(this,"请先确认车辆已停放",Toast.LENGTH_SHORT).show();return;}
         final int seconds=DURATIONS[Math.max(0,Math.min(DURATIONS.length-1,duration.getSelectedItemPosition()))];
-        final int id=selectedDisplay();
+        refreshTargets();
+        final int id=selectedDisplay(), expected=expectedTarget(id);
+        if(id>=0&&id==unavailable){
+            Toast.makeText(this,"所选显示器已断开，请先重新选择",Toast.LENGTH_LONG).show();return;
+        }
+        String label=expected<0?"当前没有唯一可用目标，将记录拒绝原因。":"本次目标为显示器 id="+expected+"。";
         pendingDialog=new AlertDialog.Builder(this).setTitle("请确认车辆已停放")
-            .setMessage("测试图案将显示到外部显示器，"+seconds+" 秒后自动停止，可随时点“停止测试”。不接管仪表显示权。"
+            .setMessage(label+"测试将在 "+seconds+" 秒后自动停止，可随时点“停止测试”。不接管仪表显示权。"
                 +"若原厂警示或控件被遮挡，或出现显示异常，请立即停止。")
             .setNegativeButton("取消",null)
-            .setPositiveButton("开始",(d,w)->startTest(seconds,id)).show();
+            .setPositiveButton("开始",(d,w)->{
+                if(id!=selectedDisplay()||expected!=expectedTarget(id)||(id>=0&&!present(id))){
+                    Toast.makeText(this,"显示器已变化，请重新确认目标",Toast.LENGTH_LONG).show();
+                    return;
+                }
+                startTest(seconds,id,expected);
+            }).show();
         confirmations++;
     }
     /** Usable displays right now, asked directly instead of through the spinner. */
@@ -174,25 +219,47 @@ public class MainActivity extends Activity {
         return ids;
     }
     int candidateCount(){return candidateIds().length;}
+    private int expectedTarget(int selected){
+        if(selected>=0)return selected;
+        int[] ids=candidateIds();
+        return ids.length==1?ids[0]:-1;
+    }
+    private boolean present(int id){
+        for(int candidate:candidateIds())if(candidate==id)return true;
+        return false;
+    }
     void setParked(boolean value){parked.setChecked(value);}
     void selectDuration(int seconds){
         for(int i=0;i<DURATIONS.length;i++)if(DURATIONS[i]==seconds)duration.setSelection(i);
     }
     /** Explicit Start. The service repeats every check before it opens a session. */
     boolean startTest(int seconds,int displayId){
-        if(State.current.busy()||ClusterRenderService.sessionOpen()||!parked.isChecked())return false;
+        return startTest(seconds,displayId,expectedTarget(displayId));
+    }
+    private boolean startTest(int seconds,int displayId,int expected){
+        if(State.current.busy()||ClusterRenderService.sessionOpen()||!parked.isChecked()
+                ||ClusterRenderService.owner!=this||isFinishing())return false;
+        long request=State.reserveStart();
+        if(request==0)return false;
         Intent i=new Intent(this,ClusterRenderService.class).setAction(ClusterRenderService.ACTION_START)
+            .putExtra("request",request).putExtra("expected",expected)
             .putExtra("duration",seconds).putExtra("display",displayId).putExtra("ack",true);
-        try{if(Build.VERSION.SDK_INT>=26)Modern26.start(this,i);else startService(i);}
-        catch(Exception e){State.failed("无法启动服务："+e,false);}
+        try{
+            if(Build.VERSION.SDK_INT>=26)Modern26.start(this,i);
+            else if(startService(i)==null)throw new IllegalStateException("服务不可用");
+        }catch(Exception e){
+            State.cancelStart(request);State.failed("无法启动服务："+e.getClass().getSimpleName(),true);
+            render();return false;
+        }
         render();
         return true;
     }
     void requestStop(){
-        if(!State.stop())return;
+        if(!State.stop()){render();return;}
         render();
         // The service also ends the session by itself when this request does not arrive.
-        try{startService(new Intent(this,ClusterRenderService.class).setAction(ClusterRenderService.ACTION_STOP));}
+        try{startService(new Intent(this,ClusterRenderService.class).setAction(ClusterRenderService.ACTION_STOP)
+            .putExtra("request",State.requestId()));}
         catch(Exception e){State.update(null,"停止请求失败，稍后自动停止："+e,-1);}
     }
 
@@ -254,6 +321,7 @@ public class MainActivity extends Activity {
             case "SELECTED_DISPLAY_UNAVAILABLE":return "所选显示器当前不可用";
             case "NO_OWNER_ACTIVITY":return "前台界面未就绪，无法显示";
             case "TASK_REMOVED":case "SERVICE_DESTROYED":return "后台服务被结束，测试已停止";
+            case "RELEASE_FAILED":return "无法确认测试窗口已移除，请结束本工具，勿继续测试";
             default:return "测试未能开始或已异常停止";
         }
     }
@@ -388,6 +456,8 @@ public class MainActivity extends Activity {
     static String digest(File file)throws Exception{try(InputStream in=new FileInputStream(file)){return digestStream(in);}}
     static File latestReport(File parent){
         File pointer=new File(parent,"latest-report.txt");
+        File pendingFile=new File(parent,"latest-report.pending");
+        if(pendingFile.isFile())pointer=pendingFile;
         if(pointer.isFile()){
             try(BufferedReader r=new BufferedReader(new InputStreamReader(new FileInputStream(pointer),UTF8))){
                 String name=r.readLine();

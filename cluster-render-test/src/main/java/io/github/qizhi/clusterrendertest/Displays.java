@@ -48,7 +48,8 @@ final class Displays {
         }
 
         String line() {
-            return "id=" + id + " name=" + Timeline.token(name) + " flags=" + flags
+            // A wireless display's user-chosen name may identify its owner. Keep it on the console only.
+            return "id=" + id + " name=display_" + id + " flags=" + flags
                     + " valid=" + valid + " category=" + category + " size=" + width + "x" + height
                     + " dpi=" + dpi + " hz=" + hz + " rotation=" + rotation + " state=" + state
                     + " mode=" + mode + (excluded == null ? " usable=true" : " usable=false excluded=" + excluded);
