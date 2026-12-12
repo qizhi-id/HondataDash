@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
- <application android:allowBackup="false" android:label="ClusterProbe R02" android:theme="@android:style/Theme.Holo.NoActionBar">
+ <application android:allowBackup="false" android:label="ClusterProbe R03" android:theme="@android:style/Theme.Holo.NoActionBar">
   <activity android:name=".MainActivity" android:exported="true">
    <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
   </activity>
