@@ -1,0 +1,13 @@
+plugins { id 'com.android.application' version '8.5.2' }
+android {
+ namespace 'io.github.qizhi.clusterprobe'
+ compileSdk 33
+ defaultConfig {
+  applicationId 'io.github.qizhi.clusterprobe'
+  minSdk 19
+  targetSdk 28
+  versionCode 1
+  versionName 'R01'
+ }
+ compileOptions { sourceCompatibility JavaVersion.VERSION_11; targetCompatibility JavaVersion.VERSION_11 }
+}
