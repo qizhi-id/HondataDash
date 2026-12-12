@@ -68,7 +68,7 @@ jobs:
           script: |
             adb shell getprop ro.build.version.sdk
             adb shell df
-            adb shell ls -ld /sdcard /mnt/sdcard /storage/sdcard0
+            adb shell ls -ld /sdcard /mnt/sdcard /storage/sdcard0 || true
             adb install -r delivery/HondataDash-ClusterProbe-R03.apk
             adb install -r delivery/ClusterProbe-SmokeTest.apk
             if [ "${{ matrix.api }}" -ge 23 ]; then adb shell pm grant io.github.qizhi.clusterprobe android.permission.WRITE_EXTERNAL_STORAGE; fi
