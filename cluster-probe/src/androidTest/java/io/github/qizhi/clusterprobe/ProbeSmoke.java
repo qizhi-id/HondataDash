@@ -69,6 +69,21 @@ public class ProbeSmoke extends Instrumentation {
             await(()->!MainActivity.Probe.running&&!MainActivity.Probe.quiescing,180000,"normal finalization");
             File dir=MainActivity.latestSession(c.getFilesDir());require(dir!=null,"missing session");
             File report=MainActivity.report(dir);verify(report,true);
+            require(MainActivity.progressPercent==100,"packing progress incomplete");
+            // Simulate realistic volume of APK/diagnostic binary data and validate a re-packed report.
+            File sample=new File(dir,"test-large-payload.bin");
+            try(FileOutputStream payload=new FileOutputStream(sample)){
+                Random rng=new Random(42);byte[] chunk=new byte[65536];
+                for(int i=0;i<512;i++){rng.nextBytes(chunk);payload.write(chunk);}
+            }
+            report=MainActivity.pack(dir,true);verify(report,true);
+            File broken=new File(c.getFilesDir(),"truncated-test.zip");
+            try(InputStream in=new FileInputStream(report);OutputStream dest=new FileOutputStream(broken)){
+                byte[] chunk=new byte[65536];long remaining=report.length()-22;
+                while(remaining>0){int n=in.read(chunk,0,(int)Math.min(chunk.length,remaining));if(n<0)throw new IOException("fixture truncated");dest.write(chunk,0,n);remaining-=n;}
+            }
+            boolean rejected=false;try{MainActivity.verifyZip(broken,false);}catch(Exception expected){rejected=true;}
+            require(rejected,"truncated central directory accepted");broken.delete();
             MainActivity b=(MainActivity)startActivitySync(new Intent(c,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TASK));waitForIdleSync();
             final Button export=button(b.getWindow().getDecorView(),"保存到 Download 文件夹");require(export!=null,"missing export UI");
             runOnMainSync(()->{requireClick(export);});
@@ -77,9 +92,16 @@ public class ProbeSmoke extends Instrumentation {
             require(!MainActivity.exportedPath.isEmpty(),"export failed: "+MainActivity.exportStatus);
             File downloads=new File(MainActivity.exportedPath);
             require(downloads.getName().equals(report.getName()),"wrong output filename");
+            require(MainActivity.progressPercent==100,"export progress incomplete");
             require(MainActivity.digest(downloads).equals(MainActivity.digest(report)),"external copy digest");
             verify(downloads,true);
             out.putString("exportPath",downloads.getAbsolutePath());
+            File secondary=new File(downloads.getParentFile(),"secondary-export");require(secondary.mkdir()||secondary.isDirectory(),"secondary directory");
+            File duplicate=new File(MainActivity.saveVerified(report,secondary));verify(duplicate,true);
+            File duplicate2=new File(MainActivity.saveVerified(report,secondary));require(!duplicate.equals(duplicate2)&&duplicate.isFile(),"existing export overwritten");verify(duplicate2,true);
+            File invalidTarget=new File(c.getFilesDir(),"not-a-directory");MainActivity.writeFile(invalidTarget,"test");
+            boolean refused=false;try{MainActivity.saveVerified(report,invalidTarget);}catch(Exception expected){refused=true;}
+            require(refused,"invalid destination was accepted");require(report.isFile(),"original report lost");
             runOnMainSync(()->b.startProbe(false,false));
             await(()->MainActivity.Probe.running&&MainActivity.Probe.staticDone,180000,"second capture static pass");
             File partial=MainActivity.latestSession(c.getFilesDir());require(partial!=null&&!partial.equals(dir),"new session pointer");
@@ -87,7 +109,7 @@ public class ProbeSmoke extends Instrumentation {
             await(()->!MainActivity.Probe.running&&!MainActivity.Probe.quiescing,30000,"interrupted service quiescence");
             require(!MainActivity.report(partial).exists(),"interruption should not create normal report");
             verify(MainActivity.pack(partial,true),false);
-            out.putString("stream","\nSMOKE_PASS API="+Build.VERSION.SDK_INT+" install/start/background/markers/zip/digests/export/recovery path="+out.getString("exportPath")+"\n");
+            out.putString("stream","\nSMOKE_PASS API="+Build.VERSION.SDK_INT+" install/start/background/markers/32MiB/EOCD/zip/digests/export/progress/recovery path="+out.getString("exportPath")+"\n");
             finish(Activity.RESULT_OK,out);
         }catch(Throwable e){out.putString("stream","\nSMOKE_FAIL "+android.util.Log.getStackTraceString(e)+"\n");finish(Activity.RESULT_CANCELED,out);}
     }
