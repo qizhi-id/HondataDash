@@ -4,7 +4,7 @@ android {
  compileSdk 33
  defaultConfig {
   applicationId 'io.github.qizhi.clusterprobe'
-  minSdk 19
+  minSdk 21
   targetSdk 28
   versionCode 1
   versionName 'R01'
