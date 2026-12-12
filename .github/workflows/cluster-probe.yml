@@ -24,10 +24,17 @@ jobs:
           APK=$(find cluster-probe/build/outputs/apk/debug -name '*.apk' | head -1)
           test -n "$APK"
           mkdir -p delivery
-          cp "$APK" delivery/HondataDash-ClusterProbe-R01.apk
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose delivery/HondataDash-ClusterProbe-R01.apk
+          cp "$APK" delivery/HondataDash-ClusterProbe-R02.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --min-sdk-version 17 --verbose delivery/HondataDash-ClusterProbe-R02.apk
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" | grep -E "package:|sdkVersion:|targetSdkVersion:"
+          test "$(unzip -Z1 "$APK" | grep -Ec '^classes[0-9]*\.dex *.apk > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HondataDash-ClusterProbe-R02
+          path: delivery/
+)" = 1
           (cd delivery && sha256sum *.apk > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: HondataDash-ClusterProbe-R01
+          name: HondataDash-ClusterProbe-R02
           path: delivery/
