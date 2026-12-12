@@ -175,10 +175,10 @@ public class MainActivity extends Activity {
         }
         private void capture(String name,String cmd){write(name+".txt",command(cmd,useRoot,5000));}
         private String command(String cmd,boolean privileged,long timeout){
-            final ByteArrayOutputStream bytes=new ByteArrayOutputStream();Process p=null;
+            final ByteArrayOutputStream bytes=new ByteArrayOutputStream();java.lang.Process p=null;
             try{
                 p=new ProcessBuilder(privileged?new String[]{"su","-c",cmd}:new String[]{"/system/bin/sh","-c",cmd}).redirectErrorStream(true).start();
-                final Process child=p;Thread reader=new Thread(()->{try(InputStream in=child.getInputStream()){byte[] a=new byte[4096];int k;while((k=in.read(a))!=-1){int keep=Math.min(k,512*1024-bytes.size());if(keep>0)bytes.write(a,0,keep);}}catch(IOException ignored){}});reader.setDaemon(true);reader.start();
+                final java.lang.Process child=p;Thread reader=new Thread(()->{try(InputStream in=child.getInputStream()){byte[] a=new byte[4096];int k;while((k=in.read(a))!=-1){int keep=Math.min(k,512*1024-bytes.size());if(keep>0)bytes.write(a,0,keep);}}catch(IOException ignored){}});reader.setDaemon(true);reader.start();
                 long end=SystemClock.elapsedRealtime()+timeout;Integer code=null;
                 while(SystemClock.elapsedRealtime()<end){try{code=p.exitValue();break;}catch(IllegalThreadStateException x){Thread.sleep(50);}}
                 if(code==null)p.destroy();reader.join(300);
