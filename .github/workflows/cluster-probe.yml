@@ -1,0 +1,31 @@
+name: ClusterProbe independent debug build
+on:
+  push:
+    branches: [feat/cluster-probe-r01]
+    paths: ['cluster-probe/**', '.github/workflows/cluster-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager 'platforms;android-33' 'build-tools;34.0.0'
+      - run: bash gradlew -p cluster-probe assembleDebug
+      - run: |
+          APK=$(find cluster-probe/build/outputs/apk/debug -name '*.apk' | head -1)
+          test -n "$APK"
+          mkdir -p delivery
+          cp "$APK" delivery/HondataDash-ClusterProbe-R01.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose delivery/HondataDash-ClusterProbe-R01.apk
+          (cd delivery && sha256sum *.apk > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HondataDash-ClusterProbe-R01
+          path: delivery/
