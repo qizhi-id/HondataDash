@@ -74,16 +74,49 @@ final class StorageCases {
             && !Storage.usbName("/storage/emulated/0") && !Storage.usbName("/storage/1234-ABCD"), "USB classification");
     }
 
+    // A different volume appears at the same path, with its own file of the same name.
+    // Replace a sandbox directory only; no real mount or USB setting is touched.
+    private static void replacedVolume(File root, File src, String hash, boolean afterPublish) throws Exception {
+        File mount = new File(root, "mount-" + afterPublish);
+        File old = new File(root, "removed-" + afterPublish);
+        require(mount.mkdir(), "sandbox volume");
+        String name = src.getName() + (afterPublish ? "" : ".part");
+        File replacement = new File(mount, name);
+        Storage storage = new Storage() {
+            @Override void requireMount(File folder, String id) throws IOException {
+                if (!"original".equals(id) || old.isDirectory()) throw new IOException("volume changed");
+            }
+
+            @Override void validate(File file, long size, String expected, boolean published) throws Exception {
+                super.validate(file, size, expected, published);
+                if (published != afterPublish) return;
+                require(mount.renameTo(old) && mount.mkdir(), "swap volume");
+                writeFile(replacement, "replacement media");
+            }
+        };
+        try {
+            storage.save(src, mount, hash, "original");
+            throw new AssertionError("replaced volume accepted");
+        } catch (IOException expected) {
+            require(expected.toString().contains("volume changed"), "unrelated mount failure");
+        }
+        require(replacement.isFile() && replacement.length() == 17, "deleted replacement file");
+        require(digest(new File(old, name)).equals(hash) && digest(src).equals(hash), "old volume or source altered");
+    }
+
     static void run(File sandbox) throws Exception {
         checkMounts();
         File root = new File(sandbox, "storage-" + UUID.randomUUID());
         File raw = new File(root, "session-1");
-        writeFile(new File(raw, "timeline.txt"), "1 2 session_begin n=1\n3 4 session_end n=1 outcome=USER_STOP\n");
-        writeFile(new File(raw, "report-summary.txt"), "status=COMPLETE\nsessions=1\n");
-        writeFile(new File(raw, "report-complete.txt"), "version=R01\n");
+        writeFile(new File(raw, "timeline.txt"), "1 2 session_begin n=1 duration=60\n"
+                + "3 4 session_end n=1 outcome=USER_STOP mode=ACTIVITY display=1 frames=1 total_ms=2 render_ms=1\n");
+        writeFile(new File(raw, "sessions/001-3.txt"), "index=1\noutcome=USER_STOP\nmode=ACTIVITY\n"
+                + "display=1\nframes=1\ntotal_ms=2\nrender_ms=1\nlimit_s=60\n");
         writeFile(new File(raw, "payload.txt"), "small test payload\n");
         File src = ReportZip.pack(raw);
         String sourceHash = digest(src);
+        replacedVolume(root, src, sourceHash, false);
+        replacedVolume(root, src, sourceHash, true);
         File missing = new File(root, "no-mount");
         try {
             new Storage().save(src, missing, sourceHash, "not-mounted");
@@ -139,6 +172,6 @@ final class StorageCases {
                 && sourceHash.equals(digest(again)) && partHash.equals(digest(priorPart)), "changed previous files " + fault);
         }
         android.util.Log.i("ClusterRender", "STORAGE_PASS simulated " + Arrays.toString(Fault.values())
-            + ", mount selection, absent volume, non-directory, repeated export, original files intact");
+            + ", mount selection, absent volume, replacement before/after publish, non-directory, repeated export, original files intact");
     }
 }

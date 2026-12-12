@@ -37,6 +37,20 @@ else
   adb install -r delivery/HondataDash-ClusterRender-R01.apk
 fi
 adb install -r delivery/ClusterRender-SmokeTest.apk
+# pm path names a single, unsplit APK on both test images. Pull it back before instrumentation.
+check_install() {
+  local path copy
+  path=$(adb shell pm path "$1" | tr -d '\r')
+  [[ $path =~ ^package:/data/app/[A-Za-z0-9._/-]+\.apk$ ]]
+  copy=$(mktemp)
+  adb pull "${path#package:}" "$copy" >&2
+  cmp "delivery/$2" "$copy"
+  printf '%s  %s\n' "$(sha256sum "$copy" | cut -d' ' -f1)" "$2"
+  rm -- "$copy"
+}
+check_install "$PKG" HondataDash-ClusterRender-R01.apk > evidence/installed.txt
+check_install "$PKG.test" ClusterRender-SmokeTest.apk >> evidence/installed.txt
+(cd delivery && sha256sum -c --strict ../evidence/installed.txt)
 adb shell dumpsys package "$PKG" | grep -E 'permission\.(WRITE|READ)_EXTERNAL_STORAGE' > evidence/storage-grants.txt || true
 
 # Never interpret device output as runner commands, shell input or environment.
@@ -80,10 +94,12 @@ answer render
 wait_mark stopped              # explicit Stop cleared the pattern
 sleep 1
 shot stopped
+adb shell dumpsys window > evidence/window-stopped.txt
 answer stopped
 wait_mark background           # console moved to the back
 sleep 1
 shot background
+adb shell dumpsys window > evidence/window-background.txt
 adb shell dumpsys activity > evidence/activity-background.txt
 answer background
 wait_mark remove               # display removed, then re-added: no automatic restart
@@ -112,9 +128,16 @@ if (( RENDER_API >= 23 )); then
   python3 cluster-render-test/ci/verify_pixels.py "$RENDER_API" guest | tee evidence/pixels-guest.txt
 fi
 python3 cluster-render-test/ci/verify_export.py "$RENDER_API"
+python3 cluster-render-test/ci/verify_windows_display.py "$RENDER_API" | tee evidence/window-check.txt
 for name in console saved; do
   adb pull "/sdcard/Android/data/$PKG/files/$name.png" "evidence/$name.png"
 done
 python3 -m zipfile -t transfer/report.zip > evidence/python-zipfile.txt
 unzip -t transfer/report.zip > evidence/unzip-test.txt
 cp transfer/verified.json evidence/
+# Launch the test in a fresh process without clearing app storage or starting a new render.
+timeout 3m adb shell am instrument -w -r -e phase restart \
+  "$PKG.test/io.github.qizhi.clusterrendertest.ClusterRenderSmoke" \
+  | tr -d '\r' > evidence/restart.txt
+grep -Fx "RESTART_PASS API=$RENDER_API idle stale-refused repacked" evidence/restart.txt
+grep -Fx 'INSTRUMENTATION_CODE: -1' evidence/restart.txt

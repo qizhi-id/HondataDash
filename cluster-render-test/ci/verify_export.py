@@ -55,14 +55,17 @@ def export_result(raw, api):
     require(len(matches) == 1, f"Expected one RENDER_PASS line, found {len(matches)}. See smoke-result.txt.")
     match = matches[0]
     require(match[1] == api, f"Result is for API {match[1]}, not {api}")
-    require(lines.count("INSTRUMENTATION_CODE: -1") == 1
+    require([line for line in lines if line.startswith("INSTRUMENTATION_CODE:")] == ["INSTRUMENTATION_CODE: -1"]
+            and sum("RENDER_PASS" in line for line in lines) == 1
+            and lines.index(match[0]) < lines.index("INSTRUMENTATION_CODE: -1")
             and not any("RENDER_FAIL" in line or "INSTRUMENTATION_FAILED" in line
                         or "INSTRUMENTATION_ABORTED" in line for line in lines),
             "The run did not finish with RESULT_OK. See smoke-result.txt.")
     _, background, window, checks, outcomes, digest, size, remote = match.groups()
     require(checks == CHECKS, f"Unexpected check list {checks}")
     marks = [line[5:] for line in lines if line.startswith("MARK ")]
-    require(marks == list(MARKS), f"Handshake order {marks}")
+    require(marks == list(MARKS) and lines.index("MARK " + MARKS[-1]) < lines.index(match[0]),
+            f"Handshake order {marks}")
     return dict(api=api, background=background, window=window, outcomes=outcomes,
                 sha256=digest, bytes=int(size), path=remote)
 
@@ -157,7 +160,10 @@ def check_report(archive, result):
         # A session is the timeline from its own begin line up to its own end line.
         segment = timeline[start:stop + 1]
         inside = [line for line in segment[1:] if line != ended[index - 1]]
-        outcome = fields(ended[index - 1])["outcome"]
+        begin, end = fields(begun[index - 1]), fields(ended[index - 1])
+        require(begin["sdk"] == api and int(begin["duration"]) == LIMITS.get(index, 60),
+                f"Session {index} SDK or duration mismatch")
+        outcome = end["outcome"]
         expected = SEQUENCE[index - 1]
         if expected == "background":
             expected = "WINDOW_HIDDEN" if background == "hidden" else "USER_STOP"
@@ -172,8 +178,10 @@ def check_report(archive, result):
                 f"Session {index} display choice {select}")
         displays = [fields(line) for line in inside if line.split(" ")[2] == "display"]
         usable = sorted(int(line["id"]) for line in displays if line["usable"] == "true")
-        require(len(usable) == CANDIDATES[index - 1]
-                and all(line["id"] != "0" and line["category"] == "true"
+        require(len(usable) == CANDIDATES[index - 1] == int(select[0]["candidates"])
+                and len({line["id"] for line in displays}) == len(displays)
+                and all(line["n"] == str(index) for line in displays)
+                and all(int(line["id"]) > 0 and line["category"] == "true" and line["valid"] == "true"
                         for line in displays if line["usable"] == "true")
                 and all(line["excluded"] == "DEFAULT_DISPLAY"
                         for line in displays if line["id"] == "0")
@@ -181,6 +189,9 @@ def check_report(archive, result):
                 f"Session {index} lists {len(usable)} usable displays: {displays}")
         show = [fields(line) for line in inside if line.split(" ")[2] == "presentation_show"]
         drawn = [fields(line) for line in inside if line.split(" ")[2] == "session_rendering"]
+        first_draw = [fields(line) for line in inside if line.split(" ")[2] == "presentation_first_draw"]
+        samples = [fields(line) for line in inside if line.split(" ")[2] == "render_sample"]
+        requested = int(begin["select"])
         if index in DRAWN:
             # The service window is tried first; it is either used or refused before the console's.
             require(len(show) == (1 if window == "SERVICE" else 2) and show[-1]["result"] == "ok",
@@ -191,8 +202,29 @@ def check_report(archive, result):
                     f"Session {index} window results {show}")
             require(len(drawn) == 1 and int(drawn[0]["display"]) in usable,
                     f"Session {index} rendered on {drawn}")
+            selected = int(select[0]["display"])
+            require(selected in usable and (requested == selected if index == 10 else requested == -1)
+                    and all(int(line["display"]) == selected for line in show + drawn + [end]),
+                    f"Session {index} target differs from selection")
+            require(len(first_draw) == 1 and first_draw[0]["display"] == str(selected)
+                    and first_draw[0]["size"] == drawn[0]["size"]
+                    and all(line["mode"] == window for line in first_draw + drawn + samples + [end])
+                    and drawn[0]["n"] == str(index) and int(end["frames"]) > 0,
+                    f"Missing first draws or inconsistent render evidence for session {index}")
+            # Short sessions can end before the first 1 s sample. The long runs must show
+            # advancing frames on an attached, visible window with a valid token.
+            require(all(sample["n"] == str(index) for sample in samples),
+                    f"Session {index} contains another session's samples")
+            if index in (2, 4):
+                frames = [int(s["frames"]) for s in samples if s["attached"] == s["token"] == "true"
+                          and s["visibility"] == "0" and s["step"] == "RENDERING"]
+                require(len(frames) >= 2 and 0 < frames[0] < frames[-1] <= int(end["frames"]),
+                        f"Missing first draws or render samples for session {index}")
         else:
-            require(not show and not drawn, f"Session {index} was refused but opened a window")
+            require(not show and not drawn and not first_draw and not samples,
+                    f"Session {index} was refused but opened a window")
+            require(int(select[0]["requested"]) == requested and requested not in usable,
+                    f"Session {index} refusal disagrees with requested display")
 
     require(removal is not None, "No display removal recorded")
     want = {"AMBIGUOUS_DISPLAY": 1, removal: 1, "NO_PRESENTATION_DISPLAY": 1,
@@ -263,7 +295,8 @@ def check_report(archive, result):
     for line in text("report-summary.txt").split("\n"):
         if "=" in line:
             key, value = line.split("=", 1)
-            summary.setdefault(key, value)
+            require(key not in summary, f"Duplicate summary field {key}")
+            summary[key] = value
     activity = window == "ACTIVITY"
     expect = {"version": "R01", "status": "COMPLETE", "sessions": "12", "interrupted_sessions": "0",
               "reached_rendering": "9", "outcomes": counts(want),
@@ -282,8 +315,8 @@ def check_report(archive, result):
 
 def displays_of(line):
     """A display entry as the inventory and the timeline both record it."""
-    return (int(line["id"]), line["usable"] == "true",
-            None if line["usable"] == "true" else line["excluded"])
+    shared = ("id", "name", "flags", "valid", "category", "size", "dpi", "hz", "state", "mode", "usable")
+    return tuple(line[key] for key in shared) + (None if line["usable"] == "true" else line["excluded"],)
 
 
 def verify_zip(path, result):

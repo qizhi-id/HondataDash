@@ -30,9 +30,13 @@ jobs:
           set -euo pipefail
           python3 -I cluster-render-test/ci/selftest_export.py cluster-render-test/ci/verify_export.py | tee selftest.txt
           grep -Fx ALL_PASS selftest.txt
+          python3 -m venv "$RUNNER_TEMP/pixels"
+          "$RUNNER_TEMP/pixels/bin/python" -m pip install numpy==2.2.6 Pillow==11.3.0
+          "$RUNNER_TEMP/pixels/bin/python" -I cluster-render-test/ci/selftest_pixels.py cluster-render-test/ci/verify_pixels.py | tee selftest-pixels.txt
+          grep -Fx ALL_PASS selftest-pixels.txt
           python3 -I -c "import ast, sys; [ast.parse(open(p, 'rb').read(), p) for p in sys.argv[1:]]" \
             cluster-render-test/ci/verify_export.py cluster-render-test/ci/verify_pixels.py \
-            cluster-render-test/ci/selftest_export.py cluster-render-test/ci/host_shot.py
+            cluster-render-test/ci/selftest_export.py cluster-render-test/ci/host_shot.py cluster-render-test/ci/verify_windows_display.py
           bash -n cluster-render-test/ci/smoke.sh
           bash -n cluster-render-test/ci/verify_volume.sh
       - run: |
@@ -47,6 +51,7 @@ jobs:
           path: |
             cluster-render-test/build/reports/lint-results-debug.*
             selftest.txt
+            selftest-pixels.txt
       - name: Verify API 17 signature, identity, permissions and single DEX
         id: candidate
         shell: bash
@@ -66,6 +71,12 @@ jobs:
           "$TOOLS/apksigner" verify --min-sdk-version 17 --verbose --print-certs "$TEST" | tee signature-test.txt
           grep -Fx 'Verified using v1 scheme (JAR signing): true' signature-test.txt
           grep -F 'CN=Android Debug' signature-test.txt
+          grep -Fx 'Number of signers: 1' signature-test.txt
+          for record in signature.txt signature-test.txt; do
+            grep -Fx 'Verified using v2 scheme (APK Signature Scheme v2): true' "$record"
+            grep -E '^Signer #1 certificate SHA-256 digest: [a-f0-9]{64}$' "$record"
+          done
+          cmp <(grep 'certificate SHA-256 digest:' signature.txt) <(grep 'certificate SHA-256 digest:' signature-test.txt)
           "$TOOLS/aapt" dump badging "$APK" > badging.txt
           grep -F "package: name='io.github.qizhi.clusterrendertest.r01' versionCode='1' versionName='R01'" badging.txt
           grep -Fx "sdkVersion:'17'" badging.txt
@@ -78,6 +89,8 @@ jobs:
           grep -Fx "sdkVersion:'17'" badging-test.txt
           "$TOOLS/aapt" dump xmltree "$APK" AndroidManifest.xml > manifest.txt
           grep -F 'android:label(0x01010001)="Cluster Render Test R01"' manifest.txt
+          test "$(grep -c 'E: uses-permission ' manifest.txt)" = 2
+          grep -A1 'android.permission.WRITE_EXTERNAL_STORAGE' manifest.txt | grep -F 'android:maxSdkVersion(0x01010271)=(type 0x10)0x1c'
           # One launcher activity and one non-exported service without a permission. No receiver, provider or
           # library: nothing can auto-start, expose a component or load vendor code.
           test "$(grep -c 'E: activity ' manifest.txt)" = 1
@@ -127,9 +140,11 @@ jobs:
         working-directory: delivery
         env:
           EXPECTED_SHA256: ${{ needs.build.outputs.apk_sha256 }}
+          EXPECTED_TEST_SHA256: ${{ needs.build.outputs.test_apk_sha256 }}
         run: |
           sha256sum --strict -c SHA256SUMS.txt
           printf '%s  HondataDash-ClusterRender-R01.apk\n' "$EXPECTED_SHA256" | sha256sum --strict -c -
+          printf '%s  ClusterRender-SmokeTest.apk\n' "$EXPECTED_TEST_SHA256" | sha256sum --strict -c -
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

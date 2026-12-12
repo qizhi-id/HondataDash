@@ -15,7 +15,12 @@ import static io.github.qizhi.clusterrendertest.State.Step;
  * presentation display while this run is live and answers every MARK handshake.
  */
 public class ClusterRenderSmoke extends Instrumentation {
-    @Override public void onCreate(Bundle args){super.onCreate(args);start();}
+    private boolean restart;
+    @Override public void onCreate(Bundle args){
+        super.onCreate(args);
+        restart=args!=null&&"restart".equals(args.getString("phase"));
+        start();
+    }
     interface Check{boolean ok()throws Exception;}
     interface Job{void run()throws Exception;}
     static void require(boolean b,String message)throws Exception{if(!b)throw new Exception(message);}
@@ -44,7 +49,7 @@ public class ClusterRenderSmoke extends Instrumentation {
     private volatile boolean answered;
     private final BroadcastReceiver receiver=new BroadcastReceiver(){
         @Override public void onReceive(Context context,Intent intent){
-            if(!intent.getStringExtra("token").equals(waiting))return;
+            if(!waiting.equals(intent.getStringExtra("token")))return;
             answered=true;
             synchronized(lock){lock.notifyAll();}
         }
@@ -144,6 +149,12 @@ public class ClusterRenderSmoke extends Instrumentation {
         require(!event(timeline,"display_removed").isEmpty(),"display removal");
         has(event(timeline,"start_ignored"),"reason=session_active","duplicate Start");
         has(event(timeline,"start_refused"),"reason=no_parked_ack","Start without acknowledgement");
+        has(event(timeline,"start_refused"),"reason=cancelled_or_stale","cancelled Start");
+        require(event(timeline,"presentation_detach").size()==9,"unbalanced detach events");
+        for(String line:event(timeline,"display")){
+            Map<String,String> d=fields(line);
+            require(("display_"+d.get("id")).equals(d.get("name")),"unredacted display");
+        }
         require(!event(timeline,"activity_start").isEmpty()&&!event(timeline,"activity_stop").isEmpty(),"console lifecycle");
         for(String unexpected:new String[]{"presentation_release_error","start_error","session_file_error"})
             require(event(timeline,unexpected).isEmpty(),"unexpected "+unexpected);
@@ -178,6 +189,7 @@ public class ClusterRenderSmoke extends Instrumentation {
         }
         String limit=fields(ended.get(3)).get("outcome").equals("TIMEOUT")?"limit_s=15\n":"";
         require(!limit.isEmpty()&&sessions.get(3).contains(limit),"timeout limit");
+        require(sessions.get(1).contains("limit_s=60\n"),"default limit");
 
         List<String> summary=lines(z,"report-summary.txt");
         has(summary,"status=COMPLETE","complete status");
@@ -308,7 +320,33 @@ public class ClusterRenderSmoke extends Instrumentation {
             MainActivity first=(MainActivity)startActivitySync(new Intent(c,MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             waitForIdleSync();
+            if(restart){
+                // A fresh instrumentation process inherits the prior run's unpacked report only.
+                require(State.current.step==Step.ERROR&&State.current.directory!=null
+                    &&new File(State.current.directory,"timeline.txt").isFile(),"missing recoverable report");
+                require(onMain(()->!((CheckBox)first.findViewById(MainActivity.ID_PARKED)).isChecked()),
+                    "parked acknowledgement persisted");
+                require(first.candidateCount()==1&&State.requestId()==0,"unexpected restart environment");
+                State restored=State.current;
+                c.startService(new Intent(c,ClusterRenderService.class).setAction(ClusterRenderService.ACTION_START)
+                    .putExtra("request",123L).putExtra("ack",true).putExtra("display",-1)
+                    .putExtra("expected",first.candidateIds()[0]));
+                SystemClock.sleep(2000);
+                require(State.current==restored&&ClusterRenderService.constructed==0
+                    &&!ClusterRenderService.sessionOpen(),"unexpected restart or stale Start accepted");
+                click(PACK);
+                step(Step.READY,60);
+                verify(MainActivity.report(restored.directory));
+                c.unregisterReceiver(receiver);
+                out.putString("stream","\nRESTART_PASS API="+Build.VERSION.SDK_INT+" idle stale-refused repacked\n");
+                finish(Activity.RESULT_OK,out);
+                return;
+            }
             require(!enabled(DOWNLOAD)&&!enabled(USB)&&!enabled(STOP)&&enabled(START),"initial controls");
+            require(onMain(()->((Spinner)first.findViewById(MainActivity.ID_DURATION))
+                .getSelectedItemPosition()==2),"default duration");
+            require(!new ClusterPresentation.Snapshot(true,true,true,1,View.GONE,800,480).drawn(),
+                "hidden first frame accepted");
             // Start without the parked acknowledgement opens nothing.
             main(()->{first.setParked(false);first.requestStart();});
             SystemClock.sleep(600);
@@ -337,8 +375,21 @@ public class ClusterRenderSmoke extends Instrumentation {
             await(()->first.candidateCount()==1,30000,"one presentation display");
             int[] ids=first.candidateIds();
             require(ids[0]!=0,"main display offered as target");
+            // Both taps occur in one main-loop turn, before the service can receive Start.
+            State old=State.current;
+            main(()->{
+                require(first.startTest(60,-1)&&State.current.step==Step.STARTING,"pending Start");
+                require(!first.startTest(60,-1),"pending Start replaced");
+                first.rebuild();
+                require(State.current.step==Step.STARTING,"pack while starting");
+                first.requestStop();
+                require(State.current==old,"Stop did not revoke pending Start");
+            });
+            SystemClock.sleep(1000);
+            require(State.current==old&&!ClusterRenderService.sessionOpen()
+                &&ClusterRenderService.constructed==made,"cancelled Start revived");
             handshake("baseline");
-            main(()->{first.selectDuration(60);first.requestStart();});
+            main(first::requestStart);
             require(onMain(()->first.pendingDialog!=null&&first.pendingDialog.isShowing()),"confirmation missing");
             main(()->first.pendingDialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick());
             await(()->rendering(ids[0]),15000,"rendering");
@@ -352,8 +403,9 @@ public class ClusterRenderSmoke extends Instrumentation {
             long frames=ClusterRenderService.live.frames;
             SystemClock.sleep(3000);
             require(ClusterRenderService.live.frames>frames,"frames did not advance");
+            before=State.current;
             click(STOP);
-            await(result(State.current,"USER_STOP"),10000,"user stop");
+            await(result(before,"USER_STOP"),10000,"user stop");
             require(!ClusterRenderService.live.attached&&ClusterRenderService.constructed==opened,"window kept after stop");
             bump(outcomes,"USER_STOP");
             handshake("stopped");
@@ -380,8 +432,9 @@ public class ClusterRenderSmoke extends Instrumentation {
             handshake("background");
             resumeConsole(c);
             if(background.equals("independent")){
+                before=State.current;
                 click(STOP);
-                await(result(State.current,"USER_STOP"),10000,"stop after the background");
+                await(result(before,"USER_STOP"),10000,"stop after the background");
                 bump(outcomes,"USER_STOP");
             }
 
@@ -392,8 +445,10 @@ public class ClusterRenderSmoke extends Instrumentation {
             SystemClock.sleep(2000);
             c.startService(new Intent(c,ClusterRenderService.class).setAction(ClusterRenderService.ACTION_START)
                 .putExtra("duration",120).putExtra("display",-1).putExtra("ack",true));
+            c.startService(new Intent(c,ClusterRenderService.class).setAction(ClusterRenderService.ACTION_STOP)
+                .putExtra("request",State.requestId()-1));
             SystemClock.sleep(500);
-            require(rendering(),"duplicate Start disturbed the session");
+            require(rendering(),"duplicate Start or stale Stop disturbed the session");
             await(result(before,"TIMEOUT"),25000,"timeout");
             bump(outcomes,"TIMEOUT");
 
@@ -435,7 +490,14 @@ public class ClusterRenderSmoke extends Instrumentation {
             require(ClusterRenderService.constructed==beforeAmbiguity,"window created for an ambiguous display set");
             bump(outcomes,"AMBIGUOUS_DISPLAY");
             before=State.current;
-            require(start(first,60,both[0]),"explicit Start refused");
+            await(()->onMain(()->((Spinner)first.findViewById(MainActivity.ID_DISPLAY)).getCount()==3),
+                5000,"idle display list refresh");
+            main(()->{
+                ((Spinner)first.findViewById(MainActivity.ID_DISPLAY)).setSelection(1);
+                require(first.selectedDisplay()==both[0],"wrong spinner mapping");
+                first.requestStart();
+            });
+            main(()->first.pendingDialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick());
             await(()->rendering(both[0]),15000,"rendering to the chosen display");
             handshake("explicit");
             SystemClock.sleep(1500);
@@ -448,8 +510,24 @@ public class ClusterRenderSmoke extends Instrumentation {
             await(result(before,"SELECTED_DISPLAY_UNAVAILABLE"),20000,"unavailable display");
             require(ClusterRenderService.constructed==settled,"window created for an unavailable display");
             bump(outcomes,"SELECTED_DISPLAY_UNAVAILABLE");
+            main(()->{
+                ((Spinner)first.findViewById(MainActivity.ID_DISPLAY)).setSelection(2);
+                require(first.selectedDisplay()==both[1],"second display not selected");
+                first.requestStart();
+                require(first.pendingDialog.isShowing(),"missing second confirmation");
+            });
             handshake("single");
-            await(()->first.candidateCount()==1,30000,"single presentation display again");
+            await(()->first.candidateCount()==1&&first.candidateIds()[0]!=both[1],30000,"selected display gone");
+            await(()->onMain(()->String.valueOf(((Spinner)first.findViewById(MainActivity.ID_DISPLAY))
+                .getSelectedItem()).contains("已断开")),5000,"disconnected selection lost");
+            State idle=State.current;
+            main(()->{
+                require(first.selectedDisplay()==both[1]&&first.pendingDialog.isShowing(),"stale selection remapped");
+                first.pendingDialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            });
+            SystemClock.sleep(1000);
+            require(State.current==idle&&ClusterRenderService.constructed==settled,"stale confirmation accepted");
+            main(()->((Spinner)first.findViewById(MainActivity.ID_DISPLAY)).setSelection(0));
 
             // 8. A destroyed service never leaves its window behind.
             before=State.current;
@@ -459,6 +537,7 @@ public class ClusterRenderSmoke extends Instrumentation {
             await(result(before,"SERVICE_DESTROYED"),15000,"service destroyed");
             require(!ClusterRenderService.sessionOpen()&&!ClusterRenderService.live.attached,"session survived its service");
             bump(outcomes,"SERVICE_DESTROYED");
+            require(ClusterRenderService.detachedCount==9,"missing actual view detach");
 
             // 9. Pack, then export the report to the public Download folder.
             File dir=State.current.directory;
@@ -506,6 +585,7 @@ public class ClusterRenderSmoke extends Instrumentation {
             require(hash.equals(MainActivity.digest(saved)),"original export damaged");
             ArchiveCases.run(c.getCacheDir());
             StorageCases.run(c.getCacheDir());
+            android.util.Log.i("ClusterRender","AUDIT_REGRESSION_PASS default pending-cancel stale-stop spinner stale-confirm detach redaction");
             c.unregisterReceiver(receiver);
             out.putString("stream","\nRENDER_PASS API="+Build.VERSION.SDK_INT+" background="+background+" window="+window
                 +" checks=ack,nodisplay,noack,render,stop,background,timeout,duplicate,removal,no-reacquire,repeat,"

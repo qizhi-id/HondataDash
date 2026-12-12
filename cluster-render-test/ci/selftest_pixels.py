@@ -1,7 +1,7 @@
 """Check of cluster-render-test/ci/verify_pixels.py with synthetic emulator screenshots.
 
 Usage: python selftest_pixels.py <path to verify_pixels.py>
-Needs numpy and Pillow; not run by CI. Prints one PASS/FAIL line per case and ALL_PASS or SOME_FAILED.
+Needs numpy and Pillow. Prints one PASS/FAIL line per case and ALL_PASS or SOME_FAILED.
 Nothing here is evidence about a device; it only exercises the PNG decoder and the thresholds.
 """
 import importlib.util
@@ -16,7 +16,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-SPEC = importlib.util.spec_from_file_location("vp", sys.argv[1])
+VERIFIER = str(Path(sys.argv[1]).resolve())  # subprocesses run from temporary evidence directories
+SPEC = importlib.util.spec_from_file_location("vp", VERIFIER)
 vp = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(vp)
 
@@ -142,13 +143,15 @@ def build(tmp, w, h, mode, shown="left"):
         "stopped": mirrored(con, left),
         "background": overlay(home, left, pattern()) if mode == "independent" else mirrored(home, left),
     }
-    # Two simulated displays: the chosen one shows the pattern, the other mirrors the main display.
-    chosen, other = (left, right) if shown == "left" else (right, left)
-    images["explicit"] = mirrored(overlay(con, chosen, pattern()), other)
+    # ClusterRenderSmoke selects overlay #1 even when the second is present. Keep the
+    # right-hand pattern fixtures (with and without navigation bar) as negative cases.
+    chosen, other = left, right
+    images["explicit"] = mirrored(overlay(con, chosen, pattern()), other, 1 if shown == "shallow" else 4)
     folder = tmp / "evidence"
     keep = folder.parent / "keep"
     folder.mkdir(exist_ok=True)
     keep.mkdir(exist_ok=True)
+    mirrored(overlay(con, right, pattern()), left).save(keep / "wrong-side.png")
     for index, (name, img) in enumerate(images.items()):
         if index % 2:
             write_png(folder / f"emulator-{name}.png", np.array(img.convert("RGBA")), 6, 4)
@@ -175,8 +178,52 @@ def build(tmp, w, h, mode, shown="left"):
 
 def verify(tmp, api, source):
     """One run of the verifier on the evidence folder, with only the source named."""
-    return subprocess.run([sys.executable, sys.argv[1], api, source], cwd=tmp, capture_output=True,
+    return subprocess.run([sys.executable, VERIFIER, api, source], cwd=tmp, capture_output=True,
                           text=True, encoding="utf-8")
+
+
+def extra_cases(tmp, keep, folder):
+    """Negative controls for evidence that passed the original four-colour check."""
+    blank = Image.new("RGB", (800, 480))
+    render = Image.open(keep / "render.png").convert("RGB")
+    right = overlay(console(800, 480), (400, 240, 400, 240), pattern())
+    transparent = render.convert("RGBA")
+    transparent.putalpha(0)
+    corners = render.copy()
+    ImageDraw.Draw(corners).rectangle((150, 80, 250, 160), fill="black")
+    smaller = overlay(console(800, 480), (0, 0, 300, 180), pattern())
+    residual = overlay(console(800, 480), (0, 0, 280, 168), pattern())
+    image = Image.open(keep / "background.png").convert("RGB")
+    ImageDraw.Draw(image).rectangle((185, 304, 220, 339), fill="yellow")
+    cases = [
+        ("hidden with launcher icon", "background", image, True),
+        ("hidden with retained frame", "background", render, False),
+        ("blank background", "background", blank, False),
+        ("blank baseline", "baseline", blank, False),
+        ("blank after Stop", "stopped", blank, False),
+        ("21px markers after Stop", "stopped", residual, False),
+        ("size change", "stopped", image.transpose(Image.Transpose.ROTATE_90), False),
+        ("wrong dimensions", "stopped", image.resize((640, 480)), False),
+        ("wrong single display", "render", right, False),
+        ("transparent", "render", transparent, False),
+        ("no centre cross", "render", corners, False),
+        ("wrong scale", "render", smaller, False),
+        ("replayed render converted to RGB", "explicit", render, False),
+    ]
+    ok = True
+    for name, step, replacement, accept in cases:
+        dest = folder / f"emulator-{step}.png"
+        replacement.save(dest)
+        result = verify(tmp, "17", "emulator")
+        passed = ((result.returncode == 0 and result.stdout.startswith("PIXELS_PASS")) if accept else
+                  (result.returncode != 0 and result.stdout.startswith("PIXELS_FAIL")))
+        ok &= passed
+        print(("PASS" if passed else "FAIL"), name, result.stdout.strip())
+        shutil.copy(keep / f"{step}.png", dest)
+    result = verify(tmp, "25", "emulator")
+    passed = result.returncode != 0 and result.stdout.startswith("PIXELS_FAIL")
+    print(("PASS" if passed else "FAIL"), "mismatched API", result.stdout.strip())
+    return ok and passed
 
 
 def main():
@@ -185,7 +232,7 @@ def main():
         scale = min(0.5, w / 800, h / 480)
         ow, oh = int(800 * scale), int(480 * scale)
         left, right = (0, 0, ow, oh), (w - ow, h - oh, ow, oh)
-        for mode, shown in (("hidden", "left"), ("hidden", "right"), ("hidden", "navbar"),
+        for mode, shown in (("hidden", "left"), ("hidden", "shallow"), ("hidden", "navbar"),
                             ("independent", "left")):
             tmp = Path(tempfile.mkdtemp(prefix="pixels-"))
             try:
@@ -205,7 +252,7 @@ def main():
                 print(("PASS" if good else "FAIL"), f"{w}x{h}", mode, shown, "guest capture", guest.stdout.strip())
                 # A missing or unknown source is refused, and so is the other source once it is gone.
                 for args in (("17",), ("17", "bogus")):
-                    refused = subprocess.run([sys.executable, sys.argv[1], *args], cwd=tmp, capture_output=True,
+                    refused = subprocess.run([sys.executable, VERIFIER, *args], cwd=tmp, capture_output=True,
                                              text=True, encoding="utf-8")
                     passed = refused.returncode != 0 and "usage" in refused.stdout
                     ok &= passed
@@ -224,6 +271,7 @@ def main():
                 for name, victim, source in (("no pattern", "render", "baseline"),
                                              ("not cleared", "stopped", "render"),
                                              ("second window", "explicit", "render"),
+                                             ("wrong chosen display", "explicit", "wrong-side"),
                                              ("cropped window", "explicit", "cropped"),
                                              ("half-size pattern", "explicit", "small"),
                                              ("background lost", "background", "baseline")):
@@ -239,6 +287,8 @@ def main():
                     ok &= passed
                     print(("PASS" if passed else "FAIL"), f"{w}x{h}", "rejected:", name, broken.stdout.strip())
                     shutil.copy(keep / f"{victim}.png", folder / f"emulator-{victim}.png")
+                if w == 800 and mode == "hidden" and shown == "left":
+                    ok &= extra_cases(tmp, keep, folder)
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
     print("ALL_PASS" if ok else "SOME_FAILED")

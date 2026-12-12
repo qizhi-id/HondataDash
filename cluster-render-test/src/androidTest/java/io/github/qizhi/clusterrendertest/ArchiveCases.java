@@ -8,6 +8,12 @@ import java.util.zip.*;
 final class ArchiveCases {
     private static final String MANIFEST = "SHA256-MANIFEST.txt", TIMELINE = "timeline.txt",
             SUMMARY = "report-summary.txt", FINISHED = "report-complete.txt";
+    private static final String START = "1 2 session_begin n=1 duration=60\n";
+    private static final String END = "3 4 session_end n=1 outcome=USER_STOP mode=ACTIVITY display=1 frames=1 total_ms=2 render_ms=1\n";
+    private static final String RECORD = "index=1\noutcome=USER_STOP\nmode=ACTIVITY\ndisplay=1\n"
+            + "frames=1\ntotal_ms=2\nrender_ms=1\nlimit_s=60\n";
+    private static final String SESSION = "sessions/001-123.txt";
+    private static String validSummary;
 
     static void run(File sandbox) throws Exception {
         File root = new File(sandbox, "archive-cases-" + System.nanoTime());
@@ -15,6 +21,13 @@ final class ArchiveCases {
         File sample = new File(root, "fixture.zip");
         require(sample.createNewFile(), "empty fixture");
         rejected(sample, "zero length");
+        File normal = new File(root, "normal");
+        MainActivity.writeFile(new File(normal, TIMELINE), START + END);
+        MainActivity.writeFile(new File(normal, SESSION), RECORD);
+        try (ZipFile zip = new ZipFile(MainActivity.pack(normal))) {
+            validSummary = text(zip, SUMMARY);
+            require(summaryIs(zip, "status=COMPLETE", "sessions=1"), "valid session marked incomplete");
+        }
         fixture(sample, "");
         MainActivity.verifyZip(sample, false, 0, 99);
         try (RandomAccessFile raf = new RandomAccessFile(sample, "rw")) {
@@ -34,9 +47,9 @@ final class ArchiveCases {
                     flip(raf, 30);
                 } else {
                     // Keep directory and descriptor consistent so only reading the bytes exposes the CRC error.
-                    // Three records precede the manifest: timeline, summary and completion marker.
+                    // Four records precede the manifest: timeline, session, summary and completion marker.
                     long last = central;
-                    for (int i = 0; i < 3; i++) last += 46 + read16(raf, last + 28)
+                    for (int i = 0; i < 4; i++) last += 46 + read16(raf, last + 28)
                             + read16(raf, last + 30) + read16(raf, last + 32);
                     boolean manifest = "manifest-crc".equals(fault);
                     long header = manifest ? last : central;
@@ -52,15 +65,15 @@ final class ArchiveCases {
         }
         for (String fault : new String[] {"hash", "no-manifest", "no-summary", "no-complete", "duplicate-row",
                 "missing-row", "invalid-status", "double-status", "bad-sessions", "traversal",
-                "windows-name", "case-collision"}) {
+                "windows-name", "case-collision", "false-count", "false-status", "bad-marker", "bad-record"}) {
             fixture(sample, fault);
             rejected(sample, fault);
         }
 
         // A pack always rewrites the summary from the timeline. Interrupted sessions stay visible.
         File partial = new File(root, "partial");
-        MainActivity.writeFile(new File(partial, TIMELINE),
-                "1 2 session_begin n=1\n3 4 session_end n=1 outcome=USER_STOP\n5 6 session_begin n=2\n");
+        MainActivity.writeFile(new File(partial, TIMELINE), START + END + "5 6 session_begin n=2 duration=60\n");
+        MainActivity.writeFile(new File(partial, SESSION), RECORD);
         for (int pass = 0; pass < 2; pass++) {
             File packed = MainActivity.pack(partial);
             MainActivity.verifyZip(packed, false, 0, 99);
@@ -73,11 +86,36 @@ final class ArchiveCases {
                 require(text(zip, TIMELINE).contains("session_begin n=2"), "partial data lost");
             }
         }
+        // Simulate process death, I/O failure, a torn final line and conflicting records.
+        // The timeline must remain available in a verified partial ZIP in every case.
+        for (String fault : new String[]{"missing", "write-error", "no-session", "torn", "wrong-id", "wrong-file"}) {
+            File interrupted = new File(root, fault);
+            String timeline = START + END;
+            if ("write-error".equals(fault)) timeline += "4 5 session_file_error error=java.io.IOException\n";
+            if ("no-session".equals(fault)) timeline = "1 2 report_open name=report-1\n";
+            if ("torn".equals(fault)) timeline = START + "3 4 session_end n=1";
+            if ("wrong-id".equals(fault)) timeline = START + END.replace("n=1 ", "n=2 ");
+            MainActivity.writeFile(new File(interrupted, TIMELINE), timeline);
+            if (!"missing".equals(fault) && !"no-session".equals(fault))
+                MainActivity.writeFile(new File(interrupted, SESSION),
+                        "wrong-file".equals(fault) ? RECORD.replace("frames=1", "frames=4") : RECORD);
+            File recovered = MainActivity.pack(interrupted);
+            MainActivity.verifyZip(recovered, false, 0, 99);
+            try (ZipFile zip = new ZipFile(recovered)) {
+                require(summaryIs(zip, "status=PARTIAL", "session_records=incomplete"), "accepted " + fault);
+                require(text(zip, TIMELINE).equals(timeline), "lost evidence " + fault);
+            }
+        }
         File complete = new File(root, "complete");
         MainActivity.writeFile(new File(complete, TIMELINE),
-                "1 2 session_begin n=1\n2 3 presentation_show mode=SERVICE result=rejected\n"
+                START + "2 3 presentation_show mode=SERVICE result=rejected\n"
                 + "3 4 presentation_show mode=ACTIVITY result=ok\n4 5 session_rendering n=1\n"
-                + "6 7 session_end n=1 outcome=TIMEOUT\n7 8 session_begin n=2\n9 10 session_end n=2 outcome=DISPLAY_REMOVED\n");
+                + END.replace("3 4 ", "6 7 ").replace("USER_STOP", "TIMEOUT")
+                + "7 8 session_begin n=2 duration=60\n"
+                + END.replace("3 4 ", "9 10 ").replace("n=1 ", "n=2 ").replace("USER_STOP", "DISPLAY_REMOVED"));
+        MainActivity.writeFile(new File(complete, SESSION), RECORD.replace("USER_STOP", "TIMEOUT"));
+        MainActivity.writeFile(new File(complete, "sessions/002-456.txt"),
+                RECORD.replace("index=1", "index=2").replace("USER_STOP", "DISPLAY_REMOVED"));
         File whole = MainActivity.pack(complete);
         try (ZipFile zip = new ZipFile(whole)) {
             require(summaryIs(zip, "status=COMPLETE", "sessions=2", "interrupted_sessions=0", "reached_rendering=1",
@@ -93,22 +131,26 @@ final class ArchiveCases {
             // The raw directory is left untouched for a later pack.
         }
         require(empty.isDirectory() && !MainActivity.report(empty).exists(), "empty report published");
-        android.util.Log.i("ClusterRender", "ARCHIVE_PASS 19 rejected archives, partial and complete summaries, "
-            + "missing timeline");
+        android.util.Log.i("ClusterRender", "ARCHIVE_PASS 23 rejected archives, partial and complete summaries, "
+            + "6 incomplete session cases, missing timeline");
     }
 
     private static void fixture(File sample, String fault) throws Exception {
         try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(sample))) {
             StringBuilder rows = new StringBuilder("SHA256  BYTES  PATH\n");
-            rows.append(add(zip, TIMELINE, "1 2 session_begin n=1\n3 4 session_end n=1 outcome=USER_STOP\n"));
-            String summary = "status=COMPLETE\nsessions=1\n";
-            if ("invalid-status".equals(fault)) summary = "status=UNKNOWN\nsessions=1\n";
-            else if ("double-status".equals(fault)) summary = "status=COMPLETE\nstatus=PARTIAL\nsessions=1\n";
-            else if ("bad-sessions".equals(fault)) summary = "status=COMPLETE\nsessions=01\n";
+            rows.append(add(zip, TIMELINE, START + END));
+            rows.append(add(zip, SESSION, "bad-record".equals(fault) ? RECORD.replace("frames=1", "frames=4") : RECORD));
+            String summary = validSummary;
+            if ("invalid-status".equals(fault)) summary = summary.replace("status=COMPLETE", "status=UNKNOWN");
+            else if ("double-status".equals(fault)) summary += "status=PARTIAL\n";
+            else if ("bad-sessions".equals(fault)) summary = summary.replace("sessions=1", "sessions=01");
+            else if ("false-count".equals(fault)) summary = summary.replace("sessions=1", "sessions=2");
+            else if ("false-status".equals(fault)) summary = summary.replace("status=COMPLETE", "status=PARTIAL");
             String row = add(zip, "no-summary".equals(fault) ? "misc.txt" : SUMMARY, summary);
             if ("hash".equals(fault)) row = (row.charAt(0) == '0' ? '1' : '0') + row.substring(1);
             if (!"missing-row".equals(fault)) rows.append(row);
-            if (!"no-complete".equals(fault)) rows.append(add(zip, FINISHED, "version=R01\n"));
+            if (!"no-complete".equals(fault)) rows.append(add(zip, FINISHED,
+                    "bad-marker".equals(fault) ? "" : "version=R01\n"));
             if ("traversal".equals(fault)) rows.append(add(zip, "../unsafe.txt", "unsafe\n"));
             if ("windows-name".equals(fault)) rows.append(add(zip, "NUL.txt", "unsafe\n"));
             if ("case-collision".equals(fault)) rows.append(add(zip, "TIMELINE.TXT", "duplicate\n"));

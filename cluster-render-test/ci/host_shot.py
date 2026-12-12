@@ -10,6 +10,7 @@ import os
 import shutil
 import socket
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -41,15 +42,18 @@ def ask(console, command, step):
 def main():
     serial, out = sys.argv[1], Path(sys.argv[2])
     port = int(serial.split("-")[1])        # emulator-5554: the console is the port below adb
-    room = out.with_name("." + out.stem)    # the emulator names the file itself
-    room.mkdir(exist_ok=True)
+    # The emulator chooses the filename. Never consume stale evidence from a prior attempt.
+    room = Path(tempfile.mkdtemp(prefix=".capture-", dir=str(out.parent)))
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=15) as console:
             console.settimeout(15)
             greeting = reply(console, "the greeting")
             if greeting[0] == REQUIRED:
                 # The line before OK quotes the token file.
-                token = Path(os.fsdecode(greeting[-2].strip(b"'"))).read_bytes().strip()
+                source = Path(os.fsdecode(greeting[-2].strip(b"'")))
+                if source != Path.home() / ".emulator_console_auth_token":
+                    raise SystemExit("Unexpected emulator console authentication path")
+                token = source.read_bytes().strip()
                 if ask(console, b"auth " + token, "authentication")[-1].startswith(b"KO"):
                     raise SystemExit("Console refused authentication")
             answer = ask(console, b"screenrecord screenshot " + os.fsencode(str(room.resolve())),
@@ -65,8 +69,8 @@ def main():
             if not files:
                 time.sleep(0.5)
                 waited += 0.5
-        if not files:
-            raise SystemExit(f"No screenshot in {room.resolve()}")
+        if len(files) != 1 or files[0].is_symlink():
+            raise SystemExit("Expected exactly one new screenshot")
         out.write_bytes(files[0].read_bytes())
         print(f"{out.name}: {answer[-1].decode('ascii', 'replace')}, {out.stat().st_size} bytes")
     except OSError as failure:

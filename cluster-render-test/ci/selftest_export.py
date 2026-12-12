@@ -439,6 +439,20 @@ def retext(name, old, new):
     return edit
 
 
+def change_event(name, old, new, n=None, has=""):
+    def mutate(sim):
+        line = event(sim, name, n, has)
+        assert old in line, line
+        change(sim, line, line.replace(old, new))
+    return mutate
+
+
+def first_draw_before_session(sim):
+    line = event(sim, "presentation_first_draw")
+    sim.lines.remove(line)
+    sim.lines.insert(0, line)
+
+
 def without_second_row(manifest):
     """The manifest without its first file row."""
     rows = manifest.splitlines(True)
@@ -544,6 +558,26 @@ BROKEN = [
      "Session 6 rendered on"),
     ("render samples missing", dict(mutate=lambda s: drop_event(s, "render_sample", all_lines=True)),
      "Missing first draws or render samples"),
+    ("second failure code", dict(result_edit=lambda t: t + ["INSTRUMENTATION_CODE: 0"]),
+     "did not finish with RESULT_OK"),
+    ("wrong usable display", dict(mutate=change_event("session_rendering", "display=3", "display=4", n=10)),
+     "target differs from selection"),
+    ("wrong explicit request", dict(mutate=change_event("session_begin", "select=3", "select=4", n=10)),
+     "target differs from selection"),
+    ("selected primary", dict(mutate=change_event("select_display", "display=3", "display=0", has="result=explicit")),
+     "target differs from selection"),
+    ("first draw on primary", dict(mutate=change_event("presentation_first_draw", "display=1", "display=0")),
+     "inconsistent render evidence"),
+    ("first draw outside session", dict(mutate=first_draw_before_session), "Missing first draws"),
+    ("all samples detached", dict(edit_files=retext("timeline.txt", b"attached=true", b"attached=false")),
+     "Missing first draws or render samples"),
+    ("sample from another session", dict(mutate=change_event("render_sample", "n=2 ", "n=7 ", n=2)),
+     "another session's samples"),
+    ("inventory size", dict(edit_files=retext("display-inventory.txt", b"size=800x480", b"size=10x10")),
+     "Inventory block 1 differs"),
+    ("conflicting status", dict(edit_files=retext("report-summary.txt", b"status=COMPLETE",
+                                                 b"status=COMPLETE\nstatus=PARTIAL")),
+     "Duplicate summary field status"),
 ]
 
 
