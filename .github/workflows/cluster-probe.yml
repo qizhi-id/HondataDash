@@ -28,9 +28,9 @@ jobs:
           TEST=$(find cluster-probe/build/outputs/apk/androidTest/debug -name '*.apk' | head -1)
           test -n "$APK" && test -n "$TEST"
           mkdir -p delivery
-          cp "$APK" delivery/HondataDash-ClusterProbe-R03.apk
+          cp "$APK" delivery/HondataDash-ClusterProbe-R04.apk
           cp "$TEST" delivery/ClusterProbe-SmokeTest.apk
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --min-sdk-version 17 --verbose delivery/HondataDash-ClusterProbe-R03.apk | tee delivery/signature.txt
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --min-sdk-version 17 --verbose delivery/HondataDash-ClusterProbe-R04.apk | tee delivery/signature.txt
           grep -F 'Verified using v1 scheme (JAR signing): true' delivery/signature.txt
           "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" | tee delivery/badging.txt
           grep -F "sdkVersion:'17'" delivery/badging.txt
@@ -38,7 +38,7 @@ jobs:
           (cd delivery && sha256sum *.apk > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: ClusterProbe-R03-build-candidate
+          name: ClusterProbe-R04-build-candidate
           path: delivery/
   smoke:
     needs: build
@@ -51,7 +51,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: ClusterProbe-R03-build-candidate
+          name: ClusterProbe-R04-build-candidate
           path: delivery
       - name: Enable KVM
         run: |
@@ -69,12 +69,17 @@ jobs:
             adb shell getprop ro.build.version.sdk
             adb shell df
             adb shell ls -ld /sdcard /mnt/sdcard /storage/sdcard0 || true
-            adb install -r delivery/HondataDash-ClusterProbe-R03.apk
+            adb install -r delivery/HondataDash-ClusterProbe-R04.apk
             adb install -r delivery/ClusterProbe-SmokeTest.apk
-            if [ "${{ matrix.api }}" -ge 23 ]; then adb shell pm grant io.github.qizhi.clusterprobe android.permission.WRITE_EXTERNAL_STORAGE; fi
-            adb shell am instrument -w io.github.qizhi.clusterprobe.test/io.github.qizhi.clusterprobe.ProbeSmoke | tee smoke-result.txt
+            if [ "${{ matrix.api }}" -ge 23 ]; then adb shell pm grant io.github.qizhi.clusterprobe.r04 android.permission.WRITE_EXTERNAL_STORAGE; fi
+            adb shell am instrument -w io.github.qizhi.clusterprobe.r04.test/io.github.qizhi.clusterprobe.ProbeSmoke | tee smoke-result.txt
             adb logcat -d -s ClusterProbe:V AndroidRuntime:E > smoke-logcat.txt
             grep -F "SMOKE_PASS API=${{ matrix.api }}" smoke-result.txt
+            REPORT=$(grep -F "SMOKE_PASS API=" smoke-result.txt | head -1 | sed 's/.* path=//' | tr -d '\r')
+            test -n "$REPORT"
+            adb pull "$REPORT" host-report.zip
+            python3 -m zipfile -t host-report.zip
+            unzip -t host-report.zip
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -88,13 +93,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: ClusterProbe-R03-build-candidate
+          name: ClusterProbe-R04-build-candidate
           path: delivery
       - uses: actions/upload-artifact@v4
         with:
-          name: HondataDash-ClusterProbe-R03-validated
+          name: HondataDash-ClusterProbe-R04-validated
           path: |
-            delivery/HondataDash-ClusterProbe-R03.apk
+            delivery/HondataDash-ClusterProbe-R04.apk
             delivery/SHA256SUMS.txt
             delivery/signature.txt
             delivery/badging.txt
