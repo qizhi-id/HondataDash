@@ -22,6 +22,8 @@ collect_logs() {
 }
 trap collect_logs EXIT
 test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "$RENDER_API"
+# Which renderer the guest uses, for reading the screenshots.
+adb shell getprop | grep -E 'qemu\.gles|ro\.hardware\.(egl|gralloc)' | tr -d '\r' > evidence/gl-props.txt || true
 
 # Emulator-only test environment: keep the screen on and start without a simulated display.
 # Android 4.2 has no "settings delete"; an empty value removes every simulated display.
@@ -52,9 +54,11 @@ wait_mark() {
 }
 answer() { adb shell am broadcast -a "$SIGNAL" --es token "$1" > "evidence/answer-$1.txt"; }
 shot() {
+  # Two captures of the same moment: the guest's own, and the display the emulator shows.
   adb shell screencap -p "/sdcard/$1.png"
-  adb pull "/sdcard/$1.png" "evidence/$1.png"
+  adb pull "/sdcard/$1.png" "evidence/guest-$1.png"
   adb shell rm "/sdcard/$1.png"
+  python3 cluster-render-test/ci/host_shot.py "$ANDROID_SERIAL" "evidence/emulator-$1.png" | tee -a evidence/host-console.txt
 }
 
 wait_mark nodisplay            # no presentation display: refused, no window
@@ -101,7 +105,12 @@ adb shell settings put global overlay_display_devices "$OVERLAY"
 answer single
 wait "$instrument"
 
-python3 cluster-render-test/ci/verify_pixels.py "$RENDER_API" | tee evidence/pixels.txt
+# On this emulator the Android 4.2 guest fills its screencap buffer with zeros while its GPU is
+# emulated, so its own captures are evidence only. The emulator's display is measured on both.
+python3 cluster-render-test/ci/verify_pixels.py "$RENDER_API" emulator | tee evidence/pixels.txt
+if (( RENDER_API >= 23 )); then
+  python3 cluster-render-test/ci/verify_pixels.py "$RENDER_API" guest | tee evidence/pixels-guest.txt
+fi
 python3 cluster-render-test/ci/verify_export.py "$RENDER_API"
 for name in console saved; do
   adb pull "/sdcard/Android/data/$PKG/files/$name.png" "evidence/$name.png"

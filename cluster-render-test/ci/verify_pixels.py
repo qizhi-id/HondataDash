@@ -1,10 +1,15 @@
-"""Measure the test pattern in the emulator's main-display screenshots.
+"""Measure the test pattern in the screenshots of a run.
 
+Usage: python3 verify_pixels.py <api> <emulator|guest>, reading evidence/<source>-<step>.png.
+"emulator" is the display the emulator shows, captured from the host; "guest" is the guest's own
+screencap.
 The platform shows a simulated display as an overlay window on the main display: half size,
-alpha 0.8, at the top left for one display and additionally at the bottom right for two.
+alpha 0.8, at the top left for one display and additionally at the bottom right for two. A
+simulated display that shows nothing mirrors the main display, so with two of them the window
+that was not chosen holds copies of the pattern at half the marker size and smaller.
 The corner markers of the pattern are saturated red, green, blue and yellow. Finding exactly
-one complete pattern proves that the window was drawn in this emulator. It says nothing about
-a real cluster, window order, or coexistence with OEM or CarPlay content.
+one complete pattern of marker-size blocks proves that the window was drawn in this emulator.
+It says nothing about a real cluster, window order, or coexistence with OEM or CarPlay content.
 """
 import re
 import struct
@@ -14,10 +19,12 @@ from pathlib import Path
 
 COLORS = ("red", "green", "blue", "yellow")
 NAMES = ("baseline", "render", "stopped", "background", "explicit")
+SOURCES = ("emulator", "guest")
 MIN = 250   # marker pixels of one color that must be visible; a marker is about 800 pixels
-GONE = 100  # marker pixels of one color that may remain where nothing is shown
 MARKER_W = 60 / 800  # marker size relative to the pattern: 60 of 800 pixels wide
 MARKER_H = 60 / 480
+BLOCK = 22  # pixels wide and high that a marker must measure to be one of the pattern: 30 in a
+            # half-size window, 15 in a mirrored copy of it
 
 
 def decode(path):
@@ -85,9 +92,9 @@ def decode(path):
     return width, height, channels, palette, rows
 
 
-def measure(name):
+def measure(source, name):
     """Screenshot -> marker pixel coordinates by color, and the image size."""
-    width, height, channels, palette, rows = decode(Path("evidence") / f"{name}.png")
+    width, height, channels, palette, rows = decode(Path("evidence") / f"{source}-{name}.png")
     found = {color: [] for color in COLORS}
     for y, line in enumerate(rows):
         for x in range(width):
@@ -105,6 +112,32 @@ def measure(name):
             elif r >= 150 and g >= 150 and b <= min(r, g) - 90:
                 found["yellow"].append((x, y))
     return found, (width, height)
+
+
+def groups(points):
+    """8-connected groups of pixels. The group grows while it is iterated."""
+    todo = set(points)
+    while todo:
+        group = [todo.pop()]
+        for x, y in group:
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    neighbour = (x + dx, y + dy)
+                    if neighbour in todo:
+                        todo.remove(neighbour)
+                        group.append(neighbour)
+        yield group
+
+
+def blocks(found):
+    """Marker pixels of the pattern itself, without the smaller mirrored copies."""
+    kept = {}
+    for color, points in found.items():
+        kept[color] = [point for group in groups(points)
+                       if (max(x for x, _ in group) - min(x for x, _ in group) >= BLOCK - 1
+                           and max(y for _, y in group) - min(y for _, y in group) >= BLOCK - 1)
+                       for point in group]
+    return kept
 
 
 def window(found, step):
@@ -156,38 +189,40 @@ def background_mode():
     return found[0]
 
 
-def main(api):
-    shots = {name: measure(name) for name in NAMES}
+def main(api, source):
+    shots = {name: measure(source, name) for name in NAMES}
     width, height = shots["baseline"][1]
 
-    def count(name, color):
-        return len(shots[name][0][color])
-
     def line(name):
-        return ",".join(f"{color}:{count(name, color)}" for color in COLORS)
+        return ",".join(f"{color}:{len(shots[name][0][color])}" for color in COLORS)
 
-    # One simulated display, no window yet, and again after the explicit Stop.
+    # One simulated display, no window yet, and again after the explicit Stop: the window then
+    # mirrors the main display, and no marker-size block of the pattern may be left in it.
     for step in ("baseline", "stopped"):
+        left = blocks(shots[step][0])
         for color in COLORS:
-            if count(step, color) > GONE:
-                raise ValueError(f"{step} shows {count(step, color)} {color} pixels")
+            if left[color]:
+                raise ValueError(f"{step} shows a {color} marker of {len(left[color])} pixels")
     # The pattern fills the top-left overlay window.
-    drawn = window(shots["render"][0], "render")
+    drawn = window(blocks(shots["render"][0]), "render")
     place(drawn, width, height, "render")
-    # Two simulated displays: only the one that was chosen shows the pattern.
-    chosen = place(window(shots["explicit"][0], "explicit"), width, height, "explicit")
+    # Two simulated displays: only the one that was chosen shows the pattern at window size.
+    chosen = place(window(blocks(shots["explicit"][0]), "explicit"), width, height, "explicit")
     # In the background an independent window keeps drawing; a hidden one ended the session by design.
     mode = background_mode()
     if mode == "independent":
-        place(window(shots["background"][0], "background"), width, height, "background")
-    print(f"PIXELS_PASS API={api} size={width}x{height} mode={mode} window={drawn[2] + 1}x{drawn[3] + 1}"
+        place(window(blocks(shots["background"][0]), "background"), width, height, "background")
+    print(f"PIXELS_PASS API={api} size={width}x{height} mode={mode}"
+          f" window={drawn[2] + 1}x{drawn[3] + 1} capture={source}"
           f" baseline={line('baseline')} render={line('render')} stopped={line('stopped')}"
           f" background={line('background')} explicit={chosen}:{line('explicit')}")
 
 
 if __name__ == "__main__":
     try:
-        main(sys.argv[1])
+        if len(sys.argv) != 3 or sys.argv[2] not in SOURCES:
+            raise ValueError(f"usage: verify_pixels.py <api> {'|'.join(SOURCES)}")
+        main(sys.argv[1], sys.argv[2])
     except (OSError, ValueError, IndexError, KeyError, struct.error, zlib.error) as failure:
         print(f"PIXELS_FAIL API={sys.argv[1] if len(sys.argv) > 1 else '?'} {failure}")
         sys.exit(1)

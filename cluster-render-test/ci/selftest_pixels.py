@@ -118,6 +118,16 @@ def cross_check(tmp, img):
     assert (np.array(palette, dtype=np.uint8)[mine] == np.array(pal.convert("RGB"))).all(), "palette"
 
 
+def mirrored(frame, rect, depth=4):
+    """An empty simulated display mirrors the main display, itself included, half size each time."""
+    for _ in range(depth):
+        frame = overlay(frame, rect, frame)
+    return frame
+
+
+STEPS = ("baseline", "render", "stopped", "background", "explicit")
+
+
 def build(tmp, w, h, mode, shown="left"):
     scale = min(0.5, w / 800, h / 480)
     ow, oh = int(800 * scale), int(480 * scale)
@@ -125,37 +135,48 @@ def build(tmp, w, h, mode, shown="left"):
     bar = 48 if shown == "navbar" else 0
     left, right = (0, 0, ow, oh), (w - ow, h - bar - oh, ow, oh)
     con = console(w, h)
+    home = console(w, h)
     images = {
-        "baseline": overlay(con, left, None),
+        "baseline": mirrored(con, left),
         "render": overlay(con, left, pattern()),
-        "stopped": overlay(con, left, None),
-        "background": overlay(console(w, h), left, pattern() if mode == "independent" else None),
-        "explicit": overlay(overlay(con, left, pattern() if shown == "left" else None),
-                            right, None if shown == "left" else pattern()),
+        "stopped": mirrored(con, left),
+        "background": overlay(home, left, pattern()) if mode == "independent" else mirrored(home, left),
     }
+    # Two simulated displays: the chosen one shows the pattern, the other mirrors the main display.
+    chosen, other = (left, right) if shown == "left" else (right, left)
+    images["explicit"] = mirrored(overlay(con, chosen, pattern()), other)
     folder = tmp / "evidence"
     keep = folder.parent / "keep"
     folder.mkdir(exist_ok=True)
     keep.mkdir(exist_ok=True)
     for index, (name, img) in enumerate(images.items()):
         if index % 2:
-            write_png(folder / f"{name}.png", np.array(img.convert("RGBA")), 6, 4)
+            write_png(folder / f"emulator-{name}.png", np.array(img.convert("RGBA")), 6, 4)
         else:
-            img.save(folder / f"{name}.png")
-        shutil.copy(folder / f"{name}.png", keep / f"{name}.png")
+            img.save(folder / f"emulator-{name}.png")
+        shutil.copy(folder / f"emulator-{name}.png", keep / f"{name}.png")
     # A cropped window loses the outer columns of its left markers.
-    x, y, ow, oh = left if shown == "left" else right
+    x, y, ow, oh = chosen
     cropped = images["explicit"].copy()
     ImageDraw.Draw(cropped).rectangle([x, y, x + 14, y + oh], fill=(0, 0, 0))
     cropped.save(keep / "cropped.png")
+    # A pattern drawn at half the window size is no more proof than a mirrored copy.
+    small = con.copy()
+    small.paste(pattern().resize((ow // 2, oh // 2), Image.BILINEAR), (x, y))
+    mirrored(small, other).save(keep / "small.png")
     (folder / "smoke-result.txt").write_text(
         "\nINSTRUMENTATION_RESULT: stream=\nRENDER_PASS API=17 background=" + mode
         + " window=ACTIVITY checks=x outcomes=TIMEOUT:1 sha256=" + "0" * 64
         + " bytes=1 path=/sdcard/Download/ClusterRender-R01-report-1.zip\n\nINSTRUMENTATION_CODE: -1\n",
         encoding="utf-8")
-    run = subprocess.run([sys.executable, sys.argv[1], "17"], cwd=tmp, capture_output=True, text=True,
-                         encoding="utf-8")
+    run = verify(tmp, "17", "emulator")
     return run, keep, folder
+
+
+def verify(tmp, api, source):
+    """One run of the verifier on the evidence folder, with only the source named."""
+    return subprocess.run([sys.executable, sys.argv[1], api, source], cwd=tmp, capture_output=True,
+                          text=True, encoding="utf-8")
 
 
 def main():
@@ -170,30 +191,54 @@ def main():
             try:
                 cross_check(tmp, pattern())
                 run, keep, folder = build(tmp, w, h, mode, shown)
-                good = run.returncode == 0 and run.stdout.startswith("PIXELS_PASS API=17")
+                good = run.returncode == 0 and run.stdout.startswith("PIXELS_PASS API=17 size=") \
+                    and " window=400x240 capture=emulator " in run.stdout
                 ok &= good
                 print(("PASS" if good else "FAIL"), f"{w}x{h}", mode, shown, run.stdout.strip() or run.stderr.strip())
+                # The same frames from the guest's own screencap are read under the other name.
+                for name in STEPS:
+                    shutil.copy(keep / f"{name}.png", folder / f"guest-{name}.png")
+                guest = verify(tmp, "17", "guest")
+                good = guest.returncode == 0 and guest.stdout.startswith("PIXELS_PASS API=17 size=") \
+                    and " window=400x240 capture=guest " in guest.stdout
+                ok &= good
+                print(("PASS" if good else "FAIL"), f"{w}x{h}", mode, shown, "guest capture", guest.stdout.strip())
+                # A missing or unknown source is refused, and so is the other source once it is gone.
+                for args in (("17",), ("17", "bogus")):
+                    refused = subprocess.run([sys.executable, sys.argv[1], *args], cwd=tmp, capture_output=True,
+                                             text=True, encoding="utf-8")
+                    passed = refused.returncode != 0 and "usage" in refused.stdout
+                    ok &= passed
+                    print(("PASS" if passed else "FAIL"), f"{w}x{h}", "rejected:", "source", args,
+                          refused.stdout.strip())
+                for name in STEPS:
+                    (folder / f"guest-{name}.png").unlink()
+                missing = verify(tmp, "17", "guest")
+                passed = missing.returncode != 0 and missing.stdout.startswith("PIXELS_FAIL")
+                ok &= passed
+                print(("PASS" if passed else "FAIL"), f"{w}x{h}", "rejected:", "no guest capture",
+                      missing.stdout.strip())
                 # Broken evidence must fail: pattern missing in render, left behind after Stop,
-                # a second window left on, a cropped window, or the pattern gone from an
-                # independent background window.
+                # a second window left on, a cropped window, a pattern of half the window size,
+                # or the pattern gone from an independent background window.
                 for name, victim, source in (("no pattern", "render", "baseline"),
                                              ("not cleared", "stopped", "render"),
                                              ("second window", "explicit", "render"),
                                              ("cropped window", "explicit", "cropped"),
+                                             ("half-size pattern", "explicit", "small"),
                                              ("background lost", "background", "baseline")):
                     if name == "second window":
                         both = overlay(overlay(console(w, h), left, pattern()), right, pattern())
-                        both.save(folder / "explicit.png")
+                        both.save(folder / "emulator-explicit.png")
                     else:
-                        shutil.copy(keep / f"{source}.png", folder / f"{victim}.png")
-                    broken = subprocess.run([sys.executable, sys.argv[1], "17"], cwd=tmp, capture_output=True,
-                                            text=True, encoding="utf-8")
+                        shutil.copy(keep / f"{source}.png", folder / f"emulator-{victim}.png")
+                    broken = verify(tmp, "17", "emulator")
                     passed = broken.returncode != 0 and broken.stdout.startswith("PIXELS_FAIL")
                     if name == "background lost" and mode != "independent":
                         passed = broken.returncode == 0   # a hidden window leaves nothing to lose
                     ok &= passed
                     print(("PASS" if passed else "FAIL"), f"{w}x{h}", "rejected:", name, broken.stdout.strip())
-                    shutil.copy(keep / f"{victim}.png", folder / f"{victim}.png")
+                    shutil.copy(keep / f"{victim}.png", folder / f"emulator-{victim}.png")
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
     print("ALL_PASS" if ok else "SOME_FAILED")

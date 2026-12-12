@@ -32,7 +32,7 @@ jobs:
           grep -Fx ALL_PASS selftest.txt
           python3 -I -c "import ast, sys; [ast.parse(open(p, 'rb').read(), p) for p in sys.argv[1:]]" \
             cluster-render-test/ci/verify_export.py cluster-render-test/ci/verify_pixels.py \
-            cluster-render-test/ci/selftest_export.py
+            cluster-render-test/ci/selftest_export.py cluster-render-test/ci/host_shot.py
           bash -n cluster-render-test/ci/smoke.sh
           bash -n cluster-render-test/ci/verify_volume.sh
       - run: |

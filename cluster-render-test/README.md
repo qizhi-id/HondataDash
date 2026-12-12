@@ -20,7 +20,7 @@
 - 候选显示器来自 `DisplayManager.getDisplays(DISPLAY_CATEGORY_PRESENTATION)`，排除默认主屏（id 0）、无效显示器、不属于 Presentation 类别的显示器和（API 19 起）私有显示器。
 - 没有候选时拒绝开始（`NO_PRESENTATION_DISPLAY`）；有多个且未指定时拒绝（`AMBIGUOUS_DISPLAY`）；指定的显示器当前不可用时拒绝（`SELECTED_DISPLAY_UNAVAILABLE`）。不做任何猜测。
 - 先尝试由服务持有的独立窗口（`mode=SERVICE`），系统拒绝时回退到前台界面持有的窗口（`mode=ACTIVITY`），两种结果都如实写入时间线。
-- 已知限制：按 AOSP 源码，API 17 和 25 上服务持有的 `Presentation` 没有可用的窗口 token，预计会被系统拒绝，实际结果以时间线的 `presentation_show` 记录为准。界面窗口依附于控制台所在任务，控制台退到后台（例如被 CarPlay 界面覆盖）时窗口被隐藏，测试以 `WINDOW_HIDDEN` 结束。也就是说，在这些系统版本上，公开 API 未必能提供真正的后台独立渲染，报告里的 `independent_window` / `activity_window` 会给出实际情况。
+- 已知限制：按 AOSP 源码，API 17 和 25 上服务持有的 `Presentation` 没有可用的窗口 token。模拟器实测（API 17 和 25）系统拒绝服务窗口（`BadTokenException`），应用回退到前台界面持有的窗口，报告结果为 `background=hidden window=ACTIVITY`。界面窗口依附于控制台所在任务，控制台退到后台（例如被 CarPlay 界面覆盖）时窗口被隐藏，测试以 `WINDOW_HIDDEN` 结束。也就是说，在这些系统版本上，公开 API 未必能提供真正的后台独立渲染；车机上的实际结果以时间线的 `presentation_show` 记录和报告里的 `independent_window` / `activity_window` 为准。
 - 应用层只能知道显示器的 id、标志和尺寸，不知道它是仪表、HDMI 输出还是厂商虚拟显示器。
 
 ## 报告内容
@@ -73,13 +73,17 @@ JDK 17，Gradle 8.7，AGP 8.5.2，compileSdk 33，minSdk 17，targetSdk 28，纯
 1. 主机校验器自检：`python3 -I cluster-render-test/ci/selftest_export.py cluster-render-test/ci/verify_export.py` 用合成报告验证 `verify_export.py`，5 个正例和 53 个破坏用例全部要给出预期结果。
 2. 构建并核对包名、版本、SDK、权限清单（只允许前台服务和外部存储读写）、单 DEX、无原生库、v1 签名、调试证书，且不是正式包名或正式证书。
 3. 模拟器 API 17 和 25（800×480），`ci/smoke.sh` 驱动一次 instrumentation 测试，覆盖 12 个会话：无外部显示器、正常渲染、手动停止、控制台退到后台、到时、显示器移除与重加后不自动重启、重复开始被忽略、两个候选时拒绝、明确指定、指定不可用、服务被结束，以及整理进度、各类保存失败与恢复。显示器变化全部通过模拟器设置完成。
-4. 截图测量（`verify_pixels.py`）、拉取报告并核对字节、SHA256 和清单（`verify_export.py`）、FAT32 镜像卸载重挂比对（`verify_volume.sh`）、Windows 解压逐文件核对（`verify_windows.ps1`）。
+4. 截图测量（`verify_pixels.py`）：每个关键步骤拍两份，客体自己的 `screencap`（`guest-*.png`）和模拟器主机侧经模拟器控制台取得的画面（`ci/host_shot.py`，`emulator-*.png`）。测量四角标记的位置和大小，证明图案画在所选的 Overlay 窗口里、停止后清除、第二个窗口没有残留。
+5. 拉取报告并核对字节、SHA256 和清单（`verify_export.py`）、FAT32 镜像卸载重挂比对（`verify_volume.sh`）、Windows 解压逐文件核对（`verify_windows.ps1`）。
+
+API 17 的限制：在这套 GPU 模拟（`-gpu swiftshader_indirect`）下，Android 4.2 客体的 `screencap` 返回全零的缓冲，连测试开始前的控制台基线也是，原因没有查明。因此 API 17 只测量主机侧取得的模拟器画面，客体截图保留为证据不作判定；API 25 两份都测量。两份画面都是模拟器的合成结果，不是任何真实显示器的输出。
 
 `ci/selftest_pixels.py` 是截图测量器的本地合成预检，需要 numpy 和 Pillow，不在 CI 中运行。合成的截图和报告只验证校验器本身，不是任何设备的证据。
 
 ## 模拟器验证不到的内容
 
 - 厂商显示服务、DaVinci、CarPlay、HDMI 输出、显示权切换和真实仪表的裁切。模拟器只是把 Overlay 显示器画在主屏上。
+- 像素证据的边界：空的模拟显示器会镜像主屏，连 Overlay 窗口自身一起逐级缩小，所以测量只认标记尺寸的色块，忽略更小的镜像副本。它证明的是模拟器合成出来的画面，不证明真实仪表上的裁切、缩放或窗口顺序。
 - 实车 USB 介质、掉电和真实的存储故障；测试用的是故障注入和主机回环镜像。
 - API 26 及以上的通知和窗口行为（没有在该范围测试）。
 - 原厂警示和控件是否会被测试图案遮挡。应用不尝试改变层级或显示权。
