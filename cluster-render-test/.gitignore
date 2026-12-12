@@ -1,0 +1,4 @@
+/build/
+/.gradle/
+/ci/__pycache__/
+local.properties

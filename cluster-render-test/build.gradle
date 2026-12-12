@@ -1,0 +1,17 @@
+plugins { id 'com.android.application' version '8.5.2' }
+android {
+    namespace 'io.github.qizhi.clusterrendertest'
+    compileSdk 33
+    defaultConfig {
+        applicationId 'io.github.qizhi.clusterrendertest.r01'
+        minSdk 17
+        multiDexEnabled false
+        targetSdk 28
+        versionCode 1
+        versionName 'R01'
+        testInstrumentationRunner 'io.github.qizhi.clusterrendertest.ClusterRenderSmoke'
+    }
+    signingConfigs { debug { enableV1Signing true; enableV2Signing true } }
+    lint { abortOnError true; checkOnly 'NewApi' }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_11; targetCompatibility JavaVersion.VERSION_11 }
+}

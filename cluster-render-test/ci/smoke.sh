@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Run the whole test in one shell. The emulator action runs script lines separately.
+# The test prints "MARK <step>" and waits. Each answer follows the emulator's display change of that step.
+set -euo pipefail
+mkdir -p evidence
+if [[ $1 == configure ]]; then
+  config="${ANDROID_AVD_HOME:?}/render.avd/config.ini"
+  sed -i -E '/^hw\.lcd\.(width|height|density)[[:space:]]*=/d' "$config"
+  # Same panel size as the two head-unit displays.
+  printf '\nhw.lcd.width=800\nhw.lcd.height=480\nhw.lcd.density=160\n' >> "$config"
+  exit 0
+fi
+
+[[ $1 == run && ${ANDROID_SERIAL:?} =~ ^emulator-[0-9]+$ ]]
+[[ ${RENDER_API:?} == 17 || $RENDER_API == 25 ]]
+PKG=io.github.qizhi.clusterrendertest.r01
+SIGNAL=io.github.qizhi.clusterrendertest.SIGNAL
+OVERLAY=800x480/160
+collect_logs() {
+  timeout 20s adb logcat -d -s ClusterRender:V AndroidRuntime:E '*:S' > evidence/smoke-logcat.txt || true
+  timeout 20s adb shell dumpsys display > evidence/display-after.txt || true
+}
+trap collect_logs EXIT
+test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "$RENDER_API"
+
+# Emulator-only test environment: keep the screen on and start without a simulated display.
+# Android 4.2 has no "settings delete"; an empty value removes every simulated display.
+adb shell svc power stayon true
+adb shell settings put system screen_off_timeout 2147483647
+adb shell "settings put global overlay_display_devices ''"
+if (( RENDER_API >= 23 )); then
+  # Legacy Android needs the full storage group at process start for a writable mount.
+  adb install -r -g delivery/HondataDash-ClusterRender-R01.apk
+else
+  adb install -r delivery/HondataDash-ClusterRender-R01.apk
+fi
+adb install -r delivery/ClusterRender-SmokeTest.apk
+adb shell dumpsys package "$PKG" | grep -E 'permission\.(WRITE|READ)_EXTERNAL_STORAGE' > evidence/storage-grants.txt || true
+
+# Never interpret device output as runner commands, shell input or environment.
+timeout 25m adb shell am instrument -w -r \
+  "$PKG.test/io.github.qizhi.clusterrendertest.ClusterRenderSmoke" \
+  > evidence/smoke-result.txt 2>&1 &
+instrument=$!
+wait_mark() {
+  local waited=0
+  until tr -d '\r' < evidence/smoke-result.txt | grep -q -x -F -- "MARK $1"; do
+    if ! kill -0 "$instrument" 2>/dev/null; then echo "test ended before MARK $1"; exit 1; fi
+    (( ++waited < 140 )) || { echo "no MARK $1 within 140 s"; exit 1; }
+    sleep 1
+  done
+}
+answer() { adb shell am broadcast -a "$SIGNAL" --es token "$1" > "evidence/answer-$1.txt"; }
+shot() {
+  adb shell screencap -p "/sdcard/$1.png"
+  adb pull "/sdcard/$1.png" "evidence/$1.png"
+  adb shell rm "/sdcard/$1.png"
+}
+
+wait_mark nodisplay            # no presentation display: refused, no window
+answer nodisplay
+wait_mark add1
+adb shell settings put global overlay_display_devices "$OVERLAY"
+answer add1
+wait_mark baseline             # display present, no window yet
+sleep 1
+shot baseline
+adb shell dumpsys display > evidence/display-baseline.txt
+answer baseline
+wait_mark render               # test pattern on the simulated display
+sleep 1
+shot render
+adb shell dumpsys display > evidence/display-render.txt
+adb shell dumpsys window > evidence/window-render.txt
+answer render
+wait_mark stopped              # explicit Stop cleared the pattern
+sleep 1
+shot stopped
+answer stopped
+wait_mark background           # console moved to the back
+sleep 1
+shot background
+adb shell dumpsys activity > evidence/activity-background.txt
+answer background
+wait_mark remove               # display removed, then re-added: no automatic restart
+adb shell "settings put global overlay_display_devices ''"
+answer remove
+wait_mark readd
+adb shell settings put global overlay_display_devices "$OVERLAY"
+answer readd
+wait_mark multi                # two displays are ambiguous until one is chosen
+adb shell "settings put global overlay_display_devices '$OVERLAY;$OVERLAY'"
+answer multi
+wait_mark explicit
+sleep 1
+shot explicit
+adb shell dumpsys window > evidence/window-explicit.txt
+answer explicit
+wait_mark single
+adb shell settings put global overlay_display_devices "$OVERLAY"
+answer single
+wait "$instrument"
+
+python3 cluster-render-test/ci/verify_pixels.py "$RENDER_API" | tee evidence/pixels.txt
+python3 cluster-render-test/ci/verify_export.py "$RENDER_API"
+for name in console saved; do
+  adb pull "/sdcard/Android/data/$PKG/files/$name.png" "evidence/$name.png"
+done
+python3 -m zipfile -t transfer/report.zip > evidence/python-zipfile.txt
+unzip -t transfer/report.zip > evidence/unzip-test.txt
+cp transfer/verified.json evidence/
