@@ -21,7 +21,7 @@ public class MainActivity extends Activity {
     static final Charset UTF8=Charset.forName("UTF-8");
     static final long MIB=1024L*1024L;
     static final String[] STAGES={"原厂导航","达芬奇动态仪表","CarPlay＋达芬奇","CarPlay＋原厂仪表","其他"};
-    private TextView status; private CheckBox root,apks; private static volatile boolean exporting;
+    private TextView status; private CheckBox root,apks; private boolean usbPermissionPending; private static volatile boolean exporting;
     static volatile String exportStatus="尚未导出";
     static volatile String exportedPath="";
     private final Handler ui=new Handler();
@@ -50,6 +50,7 @@ public class MainActivity extends Activity {
         });
         button(l,"结束采集并整理报告",v->{if(Probe.running)startService(new Intent(this,Probe.class).setAction("stop"));});
         button(l,"保存到 Download 文件夹",v->exportDownloads());
+        button(l,"直接保存到车机 U 盘",v->exportUsb());
         button(l,"其他保存位置（系统文件选择器）",v->chooseExport());
         status=new TextView(this);l.addView(status);ui.post(refresh);
     }
@@ -87,6 +88,29 @@ public class MainActivity extends Activity {
             }
         });
     }
+    private void exportUsb(){
+        if(!canExport())return;
+        if(Build.VERSION.SDK_INT>=23&&!Modern23.hasStorage(this)){usbPermissionPending=true;exportStatus="等待 U 盘存储权限";Modern23.requestStorage(this);return;}
+        performExport(src->{
+            StringBuilder failures=new StringBuilder();
+            for(String path:new String[]{"/mnt/usbdrive1","/mnt/usbdrive2","/mnt/usbdrive3","/mnt/usb_storage","/mnt/udisk","/storage/udisk"}){
+                File folder=new File(path);
+                // Never create a mount point or write to a missing/unmounted volume.
+                if(!folder.isDirectory()||!isMountedVolume(folder))continue;
+                try{return saveVerified(src,folder);}catch(Exception e){failures.append(path).append(": ").append(e).append("; ");}
+            }
+            throw new IOException("未找到可写的已挂载 U 盘；请保留原始报告，使用 Download 或文件选择器。"+failures);
+        });
+    }
+    static boolean isMountedVolume(File dir){
+        try(BufferedReader r=new BufferedReader(new InputStreamReader(new FileInputStream("/proc/mounts"),UTF8))){
+            String canonical=dir.getCanonicalPath();String line;
+            while((line=r.readLine())!=null){
+                String[] fields=line.split(" ");
+                if(fields.length>=4&&(fields[1].equals(dir.getAbsolutePath())||fields[1].equals(canonical))&&Arrays.asList(fields[3].split(",")).contains("rw"))return true;
+            }
+        }catch(Exception ignored){}return false;
+    }
     static String saveVerified(File src,File folder)throws Exception{
         if(!folder.isDirectory()&&!folder.mkdirs()&&!folder.isDirectory())throw new IOException("Cannot create "+folder);
         File dst=new File(folder,src.getName()),tmp=new File(folder,src.getName()+".tmp");
@@ -106,7 +130,7 @@ public class MainActivity extends Activity {
         MessageDigest md=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(file)){byte[] b=new byte[32768];int n;while((n=in.read(b))!=-1)md.update(b,0,n);}return hex(md.digest());
     }
     @android.annotation.TargetApi(23) @Override public void onRequestPermissionsResult(int r,String[] p,int[] grants){
-        super.onRequestPermissionsResult(r,p,grants);if(r==20){if(grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED)exportDownloads();else{exportStatus="未获得存储权限，可选择其他保存位置";toast(exportStatus);}}
+        super.onRequestPermissionsResult(r,p,grants);if(r==20){if(grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED){boolean usb=usbPermissionPending;usbPermissionPending=false;if(usb)exportUsb();else exportDownloads();}else{usbPermissionPending=false;exportStatus="未获得存储权限，可选择其他保存位置";toast(exportStatus);}}
     }
     interface Exporter {String save(File src)throws Exception;}
     private void performExport(Exporter e){
