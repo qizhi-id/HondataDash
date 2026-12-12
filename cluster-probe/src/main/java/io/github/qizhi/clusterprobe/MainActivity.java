@@ -70,8 +70,8 @@ public class MainActivity extends Activity {
     public static class Probe extends Service implements DisplayManager.DisplayListener {
         static volatile boolean running=false; static volatile String state="尚未开始";
         private ScheduledExecutorService exec; private File dir; private DisplayManager dm;
-        private boolean useRoot,copyApks; private volatile boolean finishing; private long begin; private int seq,stage;
-        private static final Pattern CANDIDATE=Pattern.compile("honda|caska|davinci|da.vinci|达芬奇|carplay|car.play|cluster|instrument|navigation|autohack|hondahack|仪表|卡仕达|andromeda|hondatadash|lvds|carservice|car.service|canbus|can.bus",Pattern.CASE_INSENSITIVE);
+        private boolean useRoot,copyApks; private volatile boolean finishing; private long lastDisplayEvent; private long begin; private int seq,stage;
+        private static final Pattern CANDIDATE=Pattern.compile("honda|caska|davinci|da.vinci|达芬奇|carplay|car.play|cluster|instrument|navigation|autohack|hondahack|仪表|卡仕达|andromeda|hondatadash|lvds|carservice|car.service|canbus|can.bus|autokit|zlink|tlink|automotive|mirrorlink|androidauto|carlink|easyconnect|car.link|da.fen.qi|dfq",Pattern.CASE_INSENSITIVE);
         private static final String FILTER="grep -iE 'display|cluster|instrument|hdmi|lvds|carplay|davinci|honda|caska|presentation|navigation|surfaceflinger' | head -n 400";
         @Override public IBinder onBind(Intent i){return null;}
         @Override public int onStartCommand(Intent i,int flags,int id){
@@ -114,7 +114,11 @@ public class MainActivity extends Activity {
                 event("root requested="+wantRoot+" granted="+useRoot);
                 snapshot("initial",true);inventory();
                 capture("services","service list");capture("packages_system","pm list packages -s -f");
-                capture("display_sysfs","ls -l /sys/class/drm /sys/class/graphics /dev/graphics");
+                capture("display_sysfs","ls -l /sys/class/drm /sys/class/graphics /dev/graphics /sys/class/switch");
+                capture("cpu","cat /proc/cpuinfo | grep -ivE 'serial|hardware id'");
+                capture("memory","cat /proc/meminfo");
+                capture("vendor_framework","ls -l /system/framework /vendor/framework /system/lib/hw /vendor/lib/hw");
+                capture("display_properties","getprop | grep -iE 'display|hdmi|lvds|surfaceflinger|graphics|carplay|cluster|lcd' | grep -ivE 'serial|password|token|macaddr'");
                 capture("surface_displays","dumpsys SurfaceFlinger --display-id");
                 state="采集中：静态信息完成";
             }catch(Exception e){event("init error "+e);state="初始化有错误："+e;}
@@ -162,7 +166,8 @@ public class MainActivity extends Activity {
                     write(prefix+"dumpsys-display.txt",command("dumpsys display",useRoot,5000));
                     write(prefix+"window-filtered.txt",command("dumpsys window windows | "+FILTER,useRoot,5000));
                     write(prefix+"activity-filtered.txt",command("dumpsys activity activities | "+FILTER,useRoot,5000));
-                    // Deliberately omit raw logcat to avoid capturing route, message or account content.
+                    // Whitelisted Android display-service tags only, plus keyword counts; no full logcat.
+                    write(prefix+"system-display-log.txt",command("logcat -d -t 1600 -v brief DisplayManagerService:V LocalDisplayAdapter:V OverlayDisplayAdapter:V VirtualDisplayAdapter:V SurfaceFlinger:V HDMIControlService:V HdmiControlService:V '*:S'",useRoot,5000));
                     write(prefix+"log-counts.txt",command("logcat -d -t 800 -v brief | grep -ioE 'DisplayManager|SurfaceFlinger|WindowManager|HDMI|LVDS|Cluster|CarPlay|Davinci' | sort | uniq -c",useRoot,5000));
                 }
                 state="采集中：已完成 "+n+" 组快照";
@@ -188,7 +193,7 @@ public class MainActivity extends Activity {
         private void event(String message){
             if(dir==null)return;try(FileOutputStream out=new FileOutputStream(new File(dir,"timeline.txt"),true)){out.write((System.currentTimeMillis()+" "+SystemClock.elapsedRealtime()+" "+message+"\n").getBytes(StandardCharsets.UTF_8));}catch(IOException ignored){}
         }
-        private void change(String kind,int id){if(running&&!finishing&&exec!=null)try{exec.execute(()->{event(kind+" "+id);snapshot(kind+"-"+id,false);});}catch(RejectedExecutionException ignored){}}
+        private void change(String kind,int id){long now=SystemClock.elapsedRealtime();if("display-changed".equals(kind)&&now-lastDisplayEvent<1500)return;lastDisplayEvent=now;if(running&&!finishing&&exec!=null)try{exec.execute(()->{event(kind+" "+id);snapshot(kind+"-"+id,false);});}catch(RejectedExecutionException ignored){}}
         @Override public void onDisplayAdded(int id){change("display-added",id);}
         @Override public void onDisplayRemoved(int id){change("display-removed",id);}
         @Override public void onDisplayChanged(int id){change("display-changed",id);}
