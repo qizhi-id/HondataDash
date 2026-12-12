@@ -65,17 +65,21 @@ public class ProbeSmoke extends Instrumentation {
                 SystemClock.sleep(2000);
             }
             c.startService(new Intent(c,MainActivity.Probe.class).setAction("stop"));
-            await(()->!MainActivity.Probe.running,180000,"normal finalization");
+            await(()->!MainActivity.Probe.running&&!MainActivity.Probe.quiescing,180000,"normal finalization");
             File dir=MainActivity.latestSession(c.getFilesDir());require(dir!=null,"missing session");
             File report=MainActivity.report(dir);verify(report,true);
-            MainActivity b=(MainActivity)startActivitySync(launch);waitForIdleSync();
+            MainActivity b=(MainActivity)startActivitySync(new Intent(c,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TASK));waitForIdleSync();
             final Button export=button(b.getWindow().getDecorView(),"保存到 Download 文件夹");require(export!=null,"missing export UI");
             runOnMainSync(()->export.performClick());
             File downloads=new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),report.getName());
             await(()->downloads.isFile()&&downloads.length()==report.length(),30000,"legacy Downloads export");
             verify(downloads,true);
-            File partial=new File(c.getFilesDir(),"session-"+(System.currentTimeMillis()+1000));require(partial.mkdirs(),"partial mkdir");
-            MainActivity.writeFile(new File(partial,"data.txt"),"recovery example");
+            runOnMainSync(()->b.startProbe(false,false));
+            await(()->MainActivity.Probe.running&&MainActivity.Probe.staticDone,180000,"second capture static pass");
+            File partial=MainActivity.latestSession(c.getFilesDir());require(partial!=null&&!partial.equals(dir),"new session pointer");
+            c.stopService(new Intent(c,MainActivity.Probe.class));
+            await(()->!MainActivity.Probe.running&&!MainActivity.Probe.quiescing,30000,"interrupted service quiescence");
+            require(!MainActivity.report(partial).exists(),"interruption should not create normal report");
             verify(MainActivity.pack(partial,true),false);
             out.putString("stream","\nSMOKE_PASS API="+Build.VERSION.SDK_INT+" install/start/background/markers/zip/digests/export/recovery\n");
             finish(Activity.RESULT_OK,out);
