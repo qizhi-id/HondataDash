@@ -417,14 +417,18 @@ public class ClusterRenderSmoke extends Instrumentation {
             frames=ClusterRenderService.live.frames;
             main(()->resumed.moveTaskToBack(true));
             long limit=SystemClock.elapsedRealtime()+8000;
-            while(rendering()&&SystemClock.elapsedRealtime()<limit)SystemClock.sleep(100);
+            // Dismissal can complete on a later main-loop turn. STOPPING is not the outcome.
+            while((rendering()||State.current.step==Step.STOPPING)&&SystemClock.elapsedRealtime()<limit)
+                SystemClock.sleep(100);
             if(rendering()){
                 await(()->ClusterRenderService.owner==null,10000,"console still started");
                 SystemClock.sleep(3000);
                 require(rendering()&&ClusterRenderService.live.frames>=frames+2,"no frames in the background");
                 background="independent";
             }else{
-                require(State.current.step==Step.IDLE&&"WINDOW_HIDDEN".equals(State.current.outcome),
+                require(State.current.step==Step.IDLE&&"WINDOW_HIDDEN".equals(State.current.outcome)
+                    &&!ClusterRenderService.sessionOpen()&&!ClusterRenderService.live.attached
+                    &&ClusterRenderService.detachedCount==2,
                     "ended in the background: "+State.current.outcome+" "+State.current.message);
                 background="hidden";
                 bump(outcomes,"WINDOW_HIDDEN");
