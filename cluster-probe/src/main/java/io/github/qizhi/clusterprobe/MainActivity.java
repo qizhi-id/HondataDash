@@ -50,6 +50,7 @@ public class MainActivity extends Activity {
             Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip").putExtra(Intent.EXTRA_TITLE,"ClusterProbe-R01-"+System.currentTimeMillis()+".zip");
             try{startActivityForResult(i,10);}catch(Exception e){Toast.makeText(this,"系统未提供文件保存器："+e,Toast.LENGTH_LONG).show();}
         });
+        button(l,"直接保存至 Download 文件夹（备用）",v->exportDownloads());
         status=new TextView(this); l.addView(status); ui.post(refresh);
     }
     private void button(LinearLayout l,String name,android.view.View.OnClickListener cb){Button b=new Button(this);b.setText(name);b.setOnClickListener(cb);l.addView(b);}
@@ -61,6 +62,23 @@ public class MainActivity extends Activity {
             if(out==null)throw new IOException("null output");copy(in,out,Long.MAX_VALUE);
             runOnUiThread(()->Toast.makeText(this,"ZIP 已保存",Toast.LENGTH_LONG).show());
         }catch(Exception e){runOnUiThread(()->Toast.makeText(this,"导出失败："+e,Toast.LENGTH_LONG).show());}}).start();
+    }
+    private void exportDownloads(){
+        File src=new File(getFilesDir(),"last-complete.zip");
+        if(Probe.running||!src.isFile()){Toast.makeText(this,"请先结束采集",Toast.LENGTH_LONG).show();return;}
+        if(Build.VERSION.SDK_INT>=29){Toast.makeText(this,"请使用系统文件保存器",Toast.LENGTH_LONG).show();return;}
+        if(Build.VERSION.SDK_INT>=23&&checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)!=PackageManager.PERMISSION_GRANTED){
+            requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE},20);return;
+        }
+        new Thread(()->{try{
+            File folder=Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);folder.mkdirs();
+            File dst=new File(folder,"ClusterProbe-R01-"+System.currentTimeMillis()+".zip");
+            try(InputStream in=new FileInputStream(src);OutputStream out=new FileOutputStream(dst)){copy(in,out,Long.MAX_VALUE);}
+            runOnUiThread(()->new AlertDialog.Builder(this).setTitle("保存成功").setMessage(dst.getAbsolutePath()).setPositiveButton("确定",null).show());
+        }catch(Exception e){runOnUiThread(()->Toast.makeText(this,"备用导出失败："+e,Toast.LENGTH_LONG).show());}}).start();
+    }
+    @Override public void onRequestPermissionsResult(int r,String[] p,int[] grants){
+        super.onRequestPermissionsResult(r,p,grants);if(r==20&&grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED)exportDownloads();
     }
     private static long copy(InputStream in,OutputStream out,long max)throws IOException{
         byte[] b=new byte[32768];long total=0;int n;
