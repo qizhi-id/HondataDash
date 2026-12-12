@@ -10,7 +10,7 @@ import android.view.Display;
 import android.graphics.Point;
 import android.widget.*;
 import java.io.*;
-import java.nio.charset.StandardCharsets;
+import java.nio.charset.Charset;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.regex.Pattern;
@@ -27,8 +27,8 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         ScrollView scroll=new ScrollView(this); LinearLayout l=new LinearLayout(this);
         l.setOrientation(1); l.setPadding(16,12,16,12); scroll.addView(l); setContentView(scroll);
-        TextView title=new TextView(this); title.setText("HondataDash ClusterProbe R01"); title.setTextSize(23); l.addView(title);
-        TextView help=new TextView(this); help.setText("仅停车状态操作。一次启动后依次停留约45秒：原厂导航页 → 达芬奇动态仪表 → CarPlay＋达芬奇 → CarPlay＋原厂仪表。每段可通过通知栏标记。最终返回此处结束并导出。不会渲染、发送CAN或修改系统。"); l.addView(help);
+        TextView title=new TextView(this); title.setText("HondataDash ClusterProbe R02"); title.setTextSize(23); l.addView(title);
+        TextView help=new TextView(this); help.setText("仅停车状态操作。一次启动后依次停留约60秒：原厂导航页 → 达芬奇动态仪表 → CarPlay＋达芬奇 → CarPlay＋原厂仪表。每段可通过通知栏标记。最终返回此处结束并导出。不会渲染、发送CAN或修改系统。"); l.addView(help);
         root=new CheckBox(this); root.setText("可选：使用已有 Root 读取厂商显示/窗口/服务信息"); l.addView(root);
         apks=new CheckBox(this); apks.setText("可选：复制匹配的厂商、仪表和 CarPlay APK（最多120 MiB）"); l.addView(apks);
         button(l,"开始一次完整采集",v->{
@@ -47,8 +47,9 @@ public class MainActivity extends Activity {
         button(l,"导出最近一次完成的 ZIP",v->{
             File f=new File(getFilesDir(),"last-complete.zip");
             if(Probe.running||!f.isFile()){Toast.makeText(this,"请先结束采集并等待报告生成",Toast.LENGTH_LONG).show();return;}
-            Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip").putExtra(Intent.EXTRA_TITLE,"ClusterProbe-R01-"+System.currentTimeMillis()+".zip");
-            try{startActivityForResult(i,10);}catch(Exception e){Toast.makeText(this,"系统未提供文件保存器："+e,Toast.LENGTH_LONG).show();}
+            if(Build.VERSION.SDK_INT<19){exportDownloads();return;}
+            Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip").putExtra(Intent.EXTRA_TITLE,"ClusterProbe-R02-"+System.currentTimeMillis()+".zip");
+            try{startActivityForResult(i,10);}catch(Exception e){exportDownloads();}
         });
         button(l,"直接保存至 Download 文件夹（备用）",v->exportDownloads());
         status=new TextView(this); l.addView(status); ui.post(refresh);
@@ -72,7 +73,7 @@ public class MainActivity extends Activity {
         }
         new Thread(()->{try{
             File folder=Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);folder.mkdirs();
-            File dst=new File(folder,"ClusterProbe-R01-"+System.currentTimeMillis()+".zip");
+            File dst=new File(folder,"ClusterProbe-R02-"+System.currentTimeMillis()+".zip");
             try(InputStream in=new FileInputStream(src);OutputStream out=new FileOutputStream(dst)){copy(in,out,Long.MAX_VALUE);}
             runOnUiThread(()->new AlertDialog.Builder(this).setTitle("保存成功").setMessage(dst.getAbsolutePath()).setPositiveButton("确定",null).show());
         }catch(Exception e){runOnUiThread(()->Toast.makeText(this,"备用导出失败："+e,Toast.LENGTH_LONG).show());}}).start();
@@ -121,10 +122,10 @@ public class MainActivity extends Activity {
         private void init(boolean wantRoot){
             try{
                 dir=new File(getFilesDir(),"session-"+System.currentTimeMillis());if(!dir.mkdirs())throw new IOException("mkdir failed");
-                write("README.txt","R01 diagnostic only. No CAN, no display ownership, no ECU access. Wall timestamps + elapsed ms. Permission failures are evidence, not absence. No network permission.\n");
+                write("README.txt","R02 diagnostic only. No CAN, no display ownership, no ECU access. Wall timestamps + elapsed ms. Permission failures are evidence, not absence. No network permission.\n");
                 event("start");
                 String[] props={"ro.product.manufacturer","ro.product.brand","ro.product.model","ro.product.device","ro.product.board","ro.board.platform","ro.hardware","ro.build.version.release","ro.build.version.sdk","ro.build.version.incremental","ro.build.display.id","ro.build.fingerprint","ro.build.type","ro.build.tags","ro.product.cpu.abi","ro.product.cpu.abilist","ro.boot.hardware"};
-                StringBuilder hw=new StringBuilder("SDK="+Build.VERSION.SDK_INT+"\nABIs="+Arrays.toString(Build.SUPPORTED_ABIS)+"\n");
+                StringBuilder hw=new StringBuilder("SDK="+Build.VERSION.SDK_INT+"\nABIs="+(Build.VERSION.SDK_INT>=21?Arrays.toString(Build.SUPPORTED_ABIS):Build.CPU_ABI+","+Build.CPU_ABI2)+"\n");
                 ActivityManager.MemoryInfo mi=new ActivityManager.MemoryInfo();((ActivityManager)getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(mi);hw.append("RAM=").append(mi.totalMem).append("\n");
                 for(String p:props)hw.append(p).append('=').append(command("getprop "+p,false,1500));
                 write("hardware.txt",hw.toString());
@@ -182,8 +183,8 @@ public class MainActivity extends Activity {
                 write(prefix+"display.txt",b.toString());event("snapshot "+n+" "+tag);
                 if(deep){
                     write(prefix+"dumpsys-display.txt",command("dumpsys display",useRoot,5000));
-                    write(prefix+"window-filtered.txt",command("dumpsys window windows | "+FILTER,useRoot,5000));
-                    write(prefix+"activity-filtered.txt",command("dumpsys activity activities | "+FILTER,useRoot,5000));
+                    write(prefix+"window-filtered.txt",filtered(command("dumpsys window windows",useRoot,5000)));
+                    write(prefix+"activity-filtered.txt",filtered(command("dumpsys activity activities",useRoot,5000)));
                     // Whitelisted Android display-service tags only, plus keyword counts; no full logcat.
                     write(prefix+"system-display-log.txt",command("logcat -d -t 1600 -v brief DisplayManagerService:V LocalDisplayAdapter:V OverlayDisplayAdapter:V VirtualDisplayAdapter:V SurfaceFlinger:V HDMIControlService:V HdmiControlService:V '*:S'",useRoot,5000));
                     write(prefix+"log-counts.txt",command("logcat -d -t 800 -v brief | grep -ioE 'DisplayManager|SurfaceFlinger|WindowManager|HDMI|LVDS|Cluster|CarPlay|Davinci' | sort | uniq -c",useRoot,5000));
@@ -191,6 +192,7 @@ public class MainActivity extends Activity {
                 state="采集中：已完成 "+n+" 组快照";
             }catch(Exception e){event("snapshot failed "+e);}
         }
+        private String filtered(String raw){StringBuilder out=new StringBuilder();int n=0;for(String line:raw.split("\\n")){if(line.startsWith("exit=")||line.startsWith("ERROR")||Pattern.compile("display|cluster|instrument|hdmi|lvds|carplay|davinci|honda|caska|presentation|navigation|surfaceflinger|permission denial|not found",Pattern.CASE_INSENSITIVE).matcher(line).find()){out.append(line).append('\n');if(++n>=400)break;}}return out.toString();}
         private void capture(String name,String cmd){write(name+".txt",command(cmd,useRoot,5000));}
         private String command(String cmd,boolean privileged,long timeout){
             final ByteArrayOutputStream bytes=new ByteArrayOutputStream();java.lang.Process p=null;
@@ -200,16 +202,16 @@ public class MainActivity extends Activity {
                 long end=SystemClock.elapsedRealtime()+timeout;Integer code=null;
                 while(SystemClock.elapsedRealtime()<end){try{code=p.exitValue();break;}catch(IllegalThreadStateException x){Thread.sleep(50);}}
                 if(code==null)p.destroy();reader.join(300);
-                return "exit="+(code==null?"TIMEOUT":code)+"\n"+new String(bytes.toByteArray(),StandardCharsets.UTF_8)+"\n";
+                return "exit="+(code==null?"TIMEOUT":code)+"\n"+new String(bytes.toByteArray(),Charset.forName("UTF-8"))+"\n";
             }catch(Exception e){return "ERROR "+e+"\n";}finally{if(p!=null)p.destroy();}
         }
         private void write(String path,String text){
             if(dir==null)return;File f=new File(dir,path);f.getParentFile().mkdirs();
-            try(FileOutputStream out=new FileOutputStream(f)){out.write(text.getBytes(StandardCharsets.UTF_8));}
+            try(FileOutputStream out=new FileOutputStream(f)){out.write(text.getBytes(Charset.forName("UTF-8")));}
             catch(IOException e){state="写入错误："+e;}
         }
         private void event(String message){
-            if(dir==null)return;try(FileOutputStream out=new FileOutputStream(new File(dir,"timeline.txt"),true)){out.write((System.currentTimeMillis()+" "+SystemClock.elapsedRealtime()+" "+message+"\n").getBytes(StandardCharsets.UTF_8));}catch(IOException ignored){}
+            if(dir==null)return;try(FileOutputStream out=new FileOutputStream(new File(dir,"timeline.txt"),true)){out.write((System.currentTimeMillis()+" "+SystemClock.elapsedRealtime()+" "+message+"\n").getBytes(Charset.forName("UTF-8")));}catch(IOException ignored){}
         }
         private void change(String kind,int id){long now=SystemClock.elapsedRealtime();if("display-changed".equals(kind)&&now-lastDisplayEvent<1500)return;lastDisplayEvent=now;if(running&&!finishing&&exec!=null)try{exec.execute(()->{event(kind+" "+id);snapshot(kind+"-"+id,false);});}catch(RejectedExecutionException ignored){}}
         @Override public void onDisplayAdded(int id){change("display-added",id);}
