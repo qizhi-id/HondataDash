@@ -22,10 +22,12 @@ public class MainActivity extends Activity {
     static final long MIB=1024L*1024L;
     static final String[] STAGES={"原厂导航","达芬奇动态仪表","CarPlay＋达芬奇","CarPlay＋原厂仪表","其他"};
     private TextView status; private CheckBox root,apks; private static volatile boolean exporting;
+    static volatile String exportStatus="尚未导出";
+    static volatile String exportedPath="";
     private final Handler ui=new Handler();
     private final Runnable refresh=new Runnable(){public void run(){
         File latest=latestSession(getFilesDir());
-        status.setText("本机 Android "+Build.VERSION.RELEASE+" / API "+Build.VERSION.SDK_INT+"\n"+Probe.state+
+        status.setText("本机 Android "+Build.VERSION.RELEASE+" / API "+Build.VERSION.SDK_INT+"\n"+Probe.state+"\n"+exportStatus+
             "\n"+(Probe.running?"采集进行中，可返回中控切换工况。":latest==null?"暂无报告。":report(latest).isFile()?"最近一次报告可导出。":"有未完成原始数据，可恢复导出。"));
         ui.postDelayed(this,1000);
     }};
@@ -58,7 +60,7 @@ public class MainActivity extends Activity {
     }
     private void button(LinearLayout l,String name,android.view.View.OnClickListener cb){Button b=new Button(this);b.setText(name);b.setOnClickListener(cb);l.addView(b);}
     @Override protected void onDestroy(){ui.removeCallbacks(refresh);super.onDestroy();}
-    private boolean canExport(){if(Probe.running||Probe.quiescing||exporting){toast("采集或整理正在进行");return false;}if(latestSession(getFilesDir())==null){toast("暂无诊断数据");return false;}return true;}
+    private boolean canExport(){if(Probe.running||Probe.quiescing||exporting){exportStatus="采集或整理正在进行";toast(exportStatus);return false;}if(latestSession(getFilesDir())==null){exportStatus="暂无诊断数据";toast(exportStatus);return false;}return true;}
     private void chooseExport(){
         if(!canExport())return;if(Build.VERSION.SDK_INT<19){exportDownloads();return;}
         Intent i=new Intent("android.intent.action.CREATE_DOCUMENT").addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip").putExtra(Intent.EXTRA_TITLE,"ClusterProbe-R03-"+System.currentTimeMillis()+".zip");
@@ -69,30 +71,51 @@ public class MainActivity extends Activity {
         final android.net.Uri uri=data.getData();
         performExport(src->{try(OutputStream out=getContentResolver().openOutputStream(uri)){if(out==null)throw new IOException("null output");try(InputStream in=new FileInputStream(src)){copy(in,out,Long.MAX_VALUE);}}return "ZIP已保存至选定位置";});
     }
-    private void exportDownloads(){
+    void exportDownloads(){
         if(!canExport())return;
         if(Build.VERSION.SDK_INT>=29){chooseExport();return;}
-        if(Build.VERSION.SDK_INT>=23&&!Modern23.hasStorage(this)){Modern23.requestStorage(this);return;}
+        if(Build.VERSION.SDK_INT>=23&&!Modern23.hasStorage(this)){exportStatus="等待存储权限";Modern23.requestStorage(this);return;}
         performExport(src->{
-            File folder=Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);if(!folder.isDirectory()&&!folder.mkdirs())throw new IOException("Download unavailable");
-            File dst=new File(folder,src.getName());File tmp=new File(folder,src.getName()+".tmp");
-            try{try(InputStream in=new FileInputStream(src);OutputStream out=new FileOutputStream(tmp)){copy(in,out,Long.MAX_VALUE);}
-                if(dst.exists()&&!dst.delete())throw new IOException("destination exists");if(!tmp.renameTo(dst))throw new IOException("rename failed");
-            }finally{if(tmp.exists())tmp.delete();}
-            return dst.getAbsolutePath();
+            File folder=Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            try{return saveVerified(src,folder);}
+            catch(Exception first){
+                android.util.Log.w("ClusterProbe","Download export failed; storage="+Environment.getExternalStorageState()+" path="+folder,first);
+                File fallback=getExternalFilesDir(null);
+                if(fallback==null)throw new IOException("Download unavailable ("+first+"); external app directory unavailable");
+                try{return saveVerified(src,fallback);}
+                catch(Exception second){throw new IOException("Download: "+first+"; fallback: "+second);}
+            }
         });
     }
+    static String saveVerified(File src,File folder)throws Exception{
+        if(!folder.isDirectory()&&!folder.mkdirs()&&!folder.isDirectory())throw new IOException("Cannot create "+folder);
+        File dst=new File(folder,src.getName()),tmp=new File(folder,src.getName()+".tmp");
+        try{
+            try(InputStream in=new FileInputStream(src);OutputStream out=new FileOutputStream(tmp)){copy(in,out,Long.MAX_VALUE);}
+            if(tmp.length()!=src.length()||!digest(tmp).equals(digest(src)))throw new IOException("Temporary file integrity mismatch");
+            if(dst.exists()&&!dst.delete())throw new IOException("Cannot replace "+dst);
+            if(!tmp.renameTo(dst)){
+                try(InputStream in=new FileInputStream(tmp);OutputStream out=new FileOutputStream(dst)){copy(in,out,Long.MAX_VALUE);}
+                catch(Exception e){dst.delete();throw e;}
+            }
+            if(dst.length()!=src.length()||!digest(dst).equals(digest(src))){dst.delete();throw new IOException("Export integrity mismatch");}
+            return dst.getAbsolutePath();
+        }finally{if(tmp.exists())tmp.delete();}
+    }
+    static String digest(File file)throws Exception{
+        MessageDigest md=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(file)){byte[] b=new byte[32768];int n;while((n=in.read(b))!=-1)md.update(b,0,n);}return hex(md.digest());
+    }
     @android.annotation.TargetApi(23) @Override public void onRequestPermissionsResult(int r,String[] p,int[] grants){
-        super.onRequestPermissionsResult(r,p,grants);if(r==20){if(grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED)exportDownloads();else toast("未获得存储权限，可选择其他保存位置");}
+        super.onRequestPermissionsResult(r,p,grants);if(r==20){if(grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED)exportDownloads();else{exportStatus="未获得存储权限，可选择其他保存位置";toast(exportStatus);}}
     }
     interface Exporter {String save(File src)throws Exception;}
     private void performExport(Exporter e){
-        if(!canExport())return;exporting=true;
+        if(!canExport())return;exporting=true;exportStatus="正在导出";exportedPath="";
         final File dir=latestSession(getFilesDir());
         new Thread(()->{try{
             File src=report(dir);if(!src.isFile())src=pack(dir,true);
-            String dest=e.save(src);runOnUiThread(()->{exporting=false;if(!isFinishing())new AlertDialog.Builder(this).setTitle("保存成功").setMessage(dest).setPositiveButton("确定",null).show();});
-        }catch(Exception ex){runOnUiThread(()->{exporting=false;toast("导出失败，原始数据保留："+ex);});}}).start();
+            String dest=e.save(src);exportedPath=dest;exportStatus="导出成功："+dest;exporting=false;runOnUiThread(()->{if(!isFinishing())new AlertDialog.Builder(this).setTitle("保存成功").setMessage(dest).setPositiveButton("确定",null).show();});
+        }catch(Exception ex){exportStatus="导出失败，原始数据保留："+ex;exporting=false;android.util.Log.e("ClusterProbe",exportStatus,ex);runOnUiThread(()->toast(exportStatus));}}).start();
     }
     private void toast(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
     static File latestSession(File parent){
