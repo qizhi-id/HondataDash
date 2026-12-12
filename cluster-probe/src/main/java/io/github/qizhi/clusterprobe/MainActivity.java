@@ -82,7 +82,7 @@ public class MainActivity extends Activity {
             return dst.getAbsolutePath();
         });
     }
-    @Override public void onRequestPermissionsResult(int r,String[] p,int[] grants){
+    @android.annotation.TargetApi(23) @Override public void onRequestPermissionsResult(int r,String[] p,int[] grants){
         super.onRequestPermissionsResult(r,p,grants);if(r==20){if(grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED)exportDownloads();else toast("未获得存储权限，可选择其他保存位置");}
     }
     interface Exporter {String save(File src)throws Exception;}
@@ -132,14 +132,14 @@ public class MainActivity extends Activity {
             if(dst.exists()&&!dst.delete())throw new IOException("previous ZIP exists");if(!tmp.renameTo(dst))throw new IOException("ZIP rename failed");return dst;
         }finally{if(tmp.exists())tmp.delete();}
     }
-    static class Modern20 {static void append(Display d,StringBuilder b){b.append(" state=").append(d.getState());}}
-    static class Modern21 {static String abis(){return Arrays.toString(Build.SUPPORTED_ABIS);}static String[] splits(ApplicationInfo a){return a.splitSourceDirs;}}
-    static class Modern23 {
+    @android.annotation.TargetApi(20) static class Modern20 {static void append(Display d,StringBuilder b){b.append(" state=").append(d.getState());}}
+    @android.annotation.TargetApi(21) static class Modern21 {static String abis(){return Arrays.toString(Build.SUPPORTED_ABIS);}static String[] splits(ApplicationInfo a){return a.splitSourceDirs;}}
+    @android.annotation.TargetApi(23) static class Modern23 {
         static void append(Display d,StringBuilder b){b.append(" mode=").append(d.getMode());for(Display.Mode m:d.getSupportedModes())b.append(" supported=").append(m);}
         static boolean hasStorage(Activity a){return a.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)==PackageManager.PERMISSION_GRANTED;}
         static void requestStorage(Activity a){a.requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE},20);}
     }
-    static class Modern26 {
+    @android.annotation.TargetApi(26) static class Modern26 {
         static void start(Context c,Intent i){c.startForegroundService(i);}
         static Notification.Builder notification(Service s){NotificationManager nm=(NotificationManager)s.getSystemService(NOTIFICATION_SERVICE);nm.createNotificationChannel(new NotificationChannel("probe","ClusterProbe",NotificationManager.IMPORTANCE_LOW));return new Notification.Builder(s,"probe");}
     }
@@ -149,11 +149,11 @@ public class MainActivity extends Activity {
         static volatile boolean staticDone=false;
         private ScheduledExecutorService dynamic;private ExecutorService statics;private File dir;private DisplayManager dm;
         private volatile boolean useRoot,finishing;private boolean copyApks;
-        private long begin,readyTime,lastDisplayEvent;private int seq,period,stage;
+        private long begin,lastDisplayEvent;private volatile long readyTime;private int seq,period,stage;
         private final Object logLock=new Object();
         private final Set<String> marked=Collections.synchronizedSet(new LinkedHashSet<String>());
         private static final Pattern CANDIDATE=Pattern.compile("honda|caska|davinci|da.vinci|达芬奇|carplay|car.play|cluster|instrument|navigation|autohack|hondahack|仪表|卡仕达|andromeda|lvds|carservice|car.service|canbus|can.bus|autokit|zlink|tlink|automotive|mirrorlink|androidauto|carlink|easyconnect|car.link|da.fen.qi|dfq|mitsubishi|clarion|microntek|com[.]syu|com[.]ts[.]|hmi|vehicle|车机|互联|导航|投屏|车况",Pattern.CASE_INSENSITIVE);
-        private static final Pattern DISPLAY=Pattern.compile("display|cluster|instrument|hdmi|lvds|carplay|davinci|honda|caska|presentation|navigation|surfaceflinger|mcurrentfocus|mfocusedapp|mresumedactivity|mowneruid|mownerpackage|window #[0-9]+|permission denial|permission denied|not found|unknown option|not supported|^exit=|^ERROR|^truncated=",Pattern.CASE_INSENSITIVE);
+        private static final Pattern DISPLAY=Pattern.compile("display|cluster|instrument|hdmi|lvds|carplay|davinci|honda|caska|presentation|navigation|surfaceflinger|graphics|lcd|hwc|mcurrentfocus|mfocusedapp|mresumedactivity|mowneruid|mownerpackage|window #[0-9]+|permission denial|permission denied|not found|unknown option|not supported|^exit=|^ERROR|^truncated=",Pattern.CASE_INSENSITIVE);
         private static final Pattern SENSITIVE=Pattern.compile("serialno|serial number|hardware id|password|passwd|token|macaddr|account=|email=|latitude|longitude|destination|phone number",Pattern.CASE_INSENSITIVE);
         @Override public IBinder onBind(Intent i){return null;}
         @Override public int onStartCommand(Intent i,int flags,int id){
@@ -208,6 +208,8 @@ public class MainActivity extends Activity {
                 capture("surface_displays","dumpsys SurfaceFlinger --display-id",false);
                 write("surface_flinger_filtered.txt",filter(read("dumpsys SurfaceFlinger",5000),DISPLAY,800));
                 capture("hardware_display_service","dumpsys hdmi_control",false);
+                write("window_displays.txt",filter(read("dumpsys window displays",5000),DISPLAY,1000));
+                write("active_services_filtered.txt",filter(read("dumpsys activity services",5000),DISPLAY,1200));
                 inventory();
                 write("static-complete.txt","Static pass finished. See inventory and command exit/coverage records.\n");
             }catch(Exception e){event("static failed "+e);write("static-error.txt",e.toString());}
@@ -236,7 +238,7 @@ public class MainActivity extends Activity {
             }
             write("packages_inventory.txt",all.toString());event("packages="+packages.size()+" candidates="+candidates.size());
             if(!copyApks){event("APK export not requested");return;}
-            Collections.sort(candidates,(a,b)->Integer.compare(priority(b),priority(a)));
+            Collections.sort(candidates,(a,b)->priority(b)-priority(a));
             for(PackageInfo p:candidates){
                 if(Thread.currentThread().isInterrupted())break;ApplicationInfo ai=p.applicationInfo;
                 ArrayList<String> paths=new ArrayList<>();paths.add(ai.sourceDir);if(Build.VERSION.SDK_INT>=21){String[] splits=Modern21.splits(ai);if(splits!=null)paths.addAll(Arrays.asList(splits));}
@@ -284,7 +286,7 @@ public class MainActivity extends Activity {
         }
         private String read(String cmd,long timeout){
             boolean r=useRoot;String out=command(cmd,r,timeout);
-            if(r&&(out.startsWith("ERROR")||out.startsWith("exit=TIMEOUT")||out.contains("Permission denied")||out.contains("Permission Denial")||out.contains("not allowed"))){
+            if(r&&(!out.startsWith("exit=0\n")||out.contains("Permission denied")||out.contains("Permission Denial")||out.contains("not allowed"))){
                 event("privileged read failed "+cmd);out+="\n[unprivileged fallback]\n"+command(cmd,false,timeout);
             }
             return out;
@@ -297,7 +299,7 @@ public class MainActivity extends Activity {
                 final java.lang.Process child=p;Thread reader=new Thread(()->{try(InputStream in=child.getInputStream()){byte[] a=new byte[4096];int k;while((k=in.read(a))!=-1){int keep=Math.min(k,512*1024-bytes.size());if(keep>0)bytes.write(a,0,keep);if(keep<k)truncated[0]=true;}}catch(IOException ignored){}});
                 reader.setDaemon(true);reader.start();long end=SystemClock.elapsedRealtime()+timeout;Integer code=null;
                 while(SystemClock.elapsedRealtime()<end){try{code=p.exitValue();break;}catch(IllegalThreadStateException x){Thread.sleep(50);}}
-                if(code==null)p.destroy();reader.join(500);if(reader.isAlive()){try{p.getInputStream().close();}catch(IOException ignored){}}
+                if(code==null)p.destroy();reader.join(500);if(reader.isAlive())p.destroy();
                 String body=new String(bytes.toByteArray(),UTF8);
                 return "exit="+(code==null?"TIMEOUT":code)+"\ntruncated="+(truncated[0]||reader.isAlive())+"\n"+(body.trim().isEmpty()?"[no output]":body)+"\n";
             }catch(InterruptedException e){Thread.currentThread().interrupt();return "ERROR interrupted\n";}catch(Exception e){return "ERROR "+e+"\n";}finally{if(p!=null)p.destroy();}
@@ -322,7 +324,9 @@ public class MainActivity extends Activity {
                 try{
                     snapshot("final",true);
                     statics.shutdown();
-                    while(!statics.awaitTermination(1,TimeUnit.SECONDS)){state="正在等待静态采集完成，再整理ZIP";}
+                    long deadline=SystemClock.elapsedRealtime()+120000;
+                    while(!statics.awaitTermination(1,TimeUnit.SECONDS)&&SystemClock.elapsedRealtime()<deadline){state="正在等待静态采集完成，再整理ZIP";}
+                    if(!statics.isTerminated()){event("static cancellation due to finalization timeout");statics.shutdownNow();if(!statics.awaitTermination(10,TimeUnit.SECONDS))throw new IOException("static worker could not stop; raw session retained");}
                     event("complete snapshots="+seq+" marked="+marked+" staticDone="+staticDone);
                     write("coverage.txt","snapshots="+seq+"\nmarked="+marked+"\nstatic-finished="+staticDone+"\nstatic-success="+new File(dir,"static-complete.txt").isFile()+"\nRoot="+useRoot+"\nAPK export requested="+copyApks+"\nEach command contains exit status and truncation. Missing markers or denied commands are not proof of absence.\n");
                     write("capture-complete.txt","Collection ended normally; individual files may contain permission or compatibility failures.\n");
