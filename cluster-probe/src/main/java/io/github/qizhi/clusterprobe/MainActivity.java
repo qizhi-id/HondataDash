@@ -172,10 +172,19 @@ public class MainActivity extends Activity {
             try(RandomAccessFile sync=new RandomAccessFile(dst,"rw")){sync.getFD().sync();}
             progress("重新读取最终 ZIP 并校验",90);
             if(dst.length()!=src.length()||!digest(dst).equals(sourceDigest))throw new IOException("Export integrity mismatch");
-            verifyZip(dst,false);
+            verifyZip(dst,true,91,98);
+            progress("同步目录记录，请勿拔出 U 盘",99);
+            if(Build.VERSION.SDK_INT>=21)Modern21.syncDirectory(folder);
+            else syncLegacyStorage();
             return dst.getAbsolutePath();
         }catch(Exception e){if(published)dst.delete();throw e;}
         finally{if(tmp.exists())tmp.delete();}
+    }
+    static void syncLegacyStorage()throws Exception{
+        java.lang.Process p=new ProcessBuilder("/system/bin/sh","-c","sync").redirectErrorStream(true).start();
+        try{long end=SystemClock.elapsedRealtime()+30000;while(SystemClock.elapsedRealtime()<end){
+            try{if(p.exitValue()!=0)throw new IOException("Legacy storage sync failed");return;}catch(IllegalThreadStateException e){Thread.sleep(100);}
+        }throw new IOException("Legacy storage sync timed out");}finally{p.destroy();}
     }
     static String digestStream(InputStream in)throws Exception{
         MessageDigest md=MessageDigest.getInstance("SHA-256");byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)md.update(b,0,n);return hex(md.digest());
@@ -252,7 +261,8 @@ public class MainActivity extends Activity {
             progress("整理并校验完成",100);return dst;
         }finally{packing=false;if(tmp.exists())tmp.delete();}
     }
-    static void verifyZip(File f,boolean showProgress)throws Exception{
+    static void verifyZip(File f,boolean showProgress)throws Exception{verifyZip(f,showProgress,78,99);}
+    static void verifyZip(File f,boolean showProgress,int from,int to)throws Exception{
         // Verify classic single-volume ZIP EOCD and central directory, then every entry against the manifest.
         try(RandomAccessFile r=new RandomAccessFile(f,"r")){
             long len=r.length();if(len<22)throw new IOException("ZIP too short");
@@ -282,7 +292,7 @@ public class MainActivity extends Activity {
                 try(InputStream in=z.getInputStream(e)){
                     int n;while((n=in.read(buf))!=-1){
                         size+=n;done+=n;md.update(buf,0,n);crc.update(buf,0,n);
-                        long now=SystemClock.elapsedRealtime();if(showProgress&&now-last>=200){progress("校验 "+index+"/"+rows.size()+"  "+amount(done)+" / "+amount(total),scaled(done,total,78,99));last=now;}
+                        long now=SystemClock.elapsedRealtime();if(showProgress&&now-last>=200){progress("校验 "+index+"/"+rows.size()+"  "+amount(done)+" / "+amount(total),scaled(done,total,from,to));last=now;}
                     }
                 }
                 if(size!=e.getSize()||crc.getValue()!=e.getCrc()||!hex(md.digest()).equals(p[0]))throw new IOException("entry integrity mismatch "+p[2]);
@@ -311,7 +321,17 @@ public class MainActivity extends Activity {
             }).show();
     }
     @android.annotation.TargetApi(20) static class Modern20 {static void append(Display d,StringBuilder b){b.append(" state=").append(d.getState());}}
-    @android.annotation.TargetApi(21) static class Modern21 {static String abis(){return Arrays.toString(Build.SUPPORTED_ABIS);}static String[] splits(ApplicationInfo a){return a.splitSourceDirs;}}
+    @android.annotation.TargetApi(21) static class Modern21 {static String abis(){return Arrays.toString(Build.SUPPORTED_ABIS);}static String[] splits(ApplicationInfo a){return a.splitSourceDirs;}
+        static void syncDirectory(File folder)throws Exception{
+            java.io.FileDescriptor fd=null;
+            try{fd=android.system.Os.open(folder.getAbsolutePath(),android.system.OsConstants.O_RDONLY|android.system.OsConstants.O_DIRECTORY,0);android.system.Os.fsync(fd);}
+            catch(android.system.ErrnoException e){
+                // FAT/FUSE may not implement directory fsync; use legacy sync command instead.
+                if(e.errno!=android.system.OsConstants.EINVAL&&e.errno!=android.system.OsConstants.EPERM&&e.errno!=android.system.OsConstants.EACCES&&e.errno!=android.system.OsConstants.ENOSYS)throw e;
+                syncLegacyStorage();
+            }finally{if(fd!=null)android.system.Os.close(fd);}
+        }
+    }
     @android.annotation.TargetApi(23) static class Modern23 {
         static void append(Display d,StringBuilder b){b.append(" mode=").append(d.getMode());for(Display.Mode m:d.getSupportedModes())b.append(" supported=").append(m);}
         static boolean hasStorage(Activity a){return a.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)==PackageManager.PERMISSION_GRANTED;}
