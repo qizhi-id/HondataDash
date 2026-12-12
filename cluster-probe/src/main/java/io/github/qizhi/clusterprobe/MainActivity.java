@@ -21,7 +21,13 @@ public class MainActivity extends Activity {
     static final Charset UTF8=Charset.forName("UTF-8");
     static final long MIB=1024L*1024L;
     static final String[] STAGES={"原厂导航","达芬奇动态仪表","CarPlay＋达芬奇","CarPlay＋原厂仪表","其他"};
-    private TextView status; private CheckBox root,apks; private boolean usbPermissionPending; private static volatile boolean exporting;
+    private TextView status,progressText; private ProgressBar progressBar; private CheckBox root,apks;
+    private Button startButton,stopButton,markButton,downloadButton,usbButton,pickerButton,rebuildButton,recoverButton;
+    static volatile String progressPhase=""; static volatile int progressPercent=-1;
+    static volatile boolean packing=false, recovering=false;
+    static void progress(String phase,int percent){progressPhase=phase;progressPercent=percent;}
+    static int scaled(long done,long total,int from,int to){return total<=0?to:from+(int)Math.min(to-from,done*(to-from)/total);}
+    static String amount(long n){return String.format(Locale.US,"%.1f MiB",n/(double)MIB);} private boolean usbPermissionPending; private static volatile boolean exporting;
     static volatile String exportStatus="尚未导出";
     static volatile String exportedPath="";
     private final Handler ui=new Handler();
@@ -29,48 +35,71 @@ public class MainActivity extends Activity {
         File latest=latestSession(getFilesDir());
         status.setText("本机 Android "+Build.VERSION.RELEASE+" / API "+Build.VERSION.SDK_INT+"\n"+Probe.state+"\n"+exportStatus+
             "\n"+(Probe.running?"采集进行中，可返回中控切换工况。":latest==null?"暂无报告。":report(latest).isFile()?"最近一次报告可导出。":"有未完成原始数据，可恢复导出。"));
-        ui.postDelayed(this,1000);
+        boolean busy=Probe.running||Probe.quiescing||exporting||packing||recovering;
+        progressBar.setVisibility(progressPhase.isEmpty()?android.view.View.GONE:android.view.View.VISIBLE);
+        progressText.setVisibility(progressPhase.isEmpty()?android.view.View.GONE:android.view.View.VISIBLE);
+        if(!progressPhase.isEmpty()){progressBar.setIndeterminate(progressPercent<0);if(progressPercent>=0)progressBar.setProgress(progressPercent);progressText.setText(progressPhase+(progressPercent<0?"":"  "+progressPercent+"%"));}
+        startButton.setEnabled(!busy);stopButton.setEnabled(Probe.running&&!Probe.stopping);markButton.setEnabled(Probe.running&&!Probe.stopping);
+        boolean ready=!busy&&latest!=null;
+        downloadButton.setEnabled(ready);usbButton.setEnabled(ready);pickerButton.setEnabled(ready);rebuildButton.setEnabled(ready);recoverButton.setEnabled(!busy);
+        ui.postDelayed(this,250);
     }};
     @Override public void onCreate(Bundle b){
         super.onCreate(b);
         ScrollView scroll=new ScrollView(this); LinearLayout l=new LinearLayout(this);
         l.setOrientation(1);l.setPadding(16,10,16,10);scroll.addView(l);setContentView(scroll);
-        TextView title=new TextView(this);title.setText("ClusterProbe R03");title.setTextSize(22);l.addView(title);
+        TextView title=new TextView(this);title.setText("ClusterProbe R04");title.setTextSize(22);l.addView(title);
+        progressText=new TextView(this);progressText.setTextSize(17);l.addView(progressText);
+        progressBar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progressBar.setMax(100);l.addView(progressBar,new LinearLayout.LayoutParams(-1,-2));
+        status=new TextView(this);l.addView(status);
         TextView help=new TextView(this);help.setText("停车操作。启动一次，初始化完成后按顺序切换：原厂导航 → 达芬奇动态仪表 → CarPlay＋达芬奇 → CarPlay＋原厂仪表。每段保持约60秒；通知栏可标记，最后结束并导出。");l.addView(help);
         root=new CheckBox(this);root.setText("使用已有 Root 增强只读诊断（可选）");l.addView(root);
         apks=new CheckBox(this);apks.setText("导出匹配的厂商/仪表/CarPlay 安装包（可选）");l.addView(apks);
-        button(l,"开始完整采集",v->{
-            if(Probe.running||Probe.quiescing||exporting)return;
+        startButton=button(l,"开始完整采集",v->{
+            if(Probe.running||Probe.quiescing||exporting||packing||recovering)return;
             new AlertDialog.Builder(this).setMessage("仅停车时操作。诊断不连接网络、不写系统、不控制显示或CAN。系统日志及应用元数据可能包含厂商信息，请审查ZIP后再分享。Root仅使用已有授权。")
                 .setNegativeButton("取消",null).setPositiveButton("开始",(d,w)->startProbe(root.isChecked(),apks.isChecked())).show();
         });
-        button(l,"标记当前工况",v->{
+        markButton=button(l,"标记当前工况",v->{
             if(!Probe.running)return;
             new AlertDialog.Builder(this).setItems(STAGES,(d,w)->startService(new Intent(this,Probe.class).setAction("mark").putExtra("marker",STAGES[w]))).show();
         });
-        button(l,"结束采集并整理报告",v->{if(Probe.running)startService(new Intent(this,Probe.class).setAction("stop"));});
-        button(l,"保存到 Download 文件夹",v->exportDownloads());
-        button(l,"直接保存到车机 U 盘",v->exportUsb());
-        button(l,"其他保存位置（系统文件选择器）",v->chooseExport());
-        status=new TextView(this);l.addView(status);ui.post(refresh);
+        stopButton=button(l,"结束采集并整理报告",v->{if(Probe.running&&!Probe.stopping){progress("正在停止采集，等待最后一组快照",-1);startService(new Intent(this,Probe.class).setAction("stop"));}});
+        downloadButton=button(l,"保存到 Download 文件夹",v->exportDownloads());
+        usbButton=button(l,"直接保存到车机 U 盘",v->exportUsb());
+        pickerButton=button(l,"其他保存位置（系统文件选择器）",v->chooseExport());
+        rebuildButton=button(l,"重新整理最近报告（不重新采集）",v->rebuild());
+        recoverButton=button(l,"恢复 R03 已采集数据（需已有 Root）",v->recoverR03());
+        ui.post(refresh);
     }
     void startProbe(boolean r,boolean a){
         Intent i=new Intent(this,Probe.class).setAction("start").putExtra("root",r).putExtra("apks",a);
         try{if(Build.VERSION.SDK_INT>=26)Modern26.start(this,i);else startService(i);}
         catch(Exception e){Probe.state="无法启动服务："+e;}
     }
-    private void button(LinearLayout l,String name,android.view.View.OnClickListener cb){Button b=new Button(this);b.setText(name);b.setOnClickListener(cb);l.addView(b);}
+    private Button button(LinearLayout l,String name,android.view.View.OnClickListener cb){Button b=new Button(this);b.setText(name);b.setOnClickListener(cb);l.addView(b);return b;}
     @Override protected void onDestroy(){ui.removeCallbacks(refresh);super.onDestroy();}
-    private boolean canExport(){if(Probe.running||Probe.quiescing||exporting){exportStatus="采集或整理正在进行";toast(exportStatus);return false;}if(latestSession(getFilesDir())==null){exportStatus="暂无诊断数据";toast(exportStatus);return false;}return true;}
+    private boolean canExport(){if(Probe.running||Probe.quiescing||exporting||packing||recovering){exportStatus="采集或整理正在进行";toast(exportStatus);return false;}if(latestSession(getFilesDir())==null){exportStatus="暂无诊断数据";toast(exportStatus);return false;}return true;}
     private void chooseExport(){
         if(!canExport())return;if(Build.VERSION.SDK_INT<19){exportDownloads();return;}
-        Intent i=new Intent("android.intent.action.CREATE_DOCUMENT").addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip").putExtra(Intent.EXTRA_TITLE,"ClusterProbe-R03-"+System.currentTimeMillis()+".zip");
+        Intent i=new Intent("android.intent.action.CREATE_DOCUMENT").addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip").putExtra(Intent.EXTRA_TITLE,"ClusterProbe-R04-"+System.currentTimeMillis()+".zip");
         try{startActivityForResult(i,10);}catch(Exception e){if(Build.VERSION.SDK_INT<29)exportDownloads();else toast("系统未提供文件保存器，原始数据已保留");}
     }
     @Override protected void onActivityResult(int req,int result,Intent data){
         super.onActivityResult(req,result,data);if(req!=10||result!=RESULT_OK||data==null||data.getData()==null||!canExport())return;
         final android.net.Uri uri=data.getData();
-        performExport(src->{try(OutputStream out=getContentResolver().openOutputStream(uri)){if(out==null)throw new IOException("null output");try(InputStream in=new FileInputStream(src)){copy(in,out,Long.MAX_VALUE);}}return "ZIP已保存至选定位置";});
+        performExport(src->{
+            ParcelFileDescriptor pfd=getContentResolver().openFileDescriptor(uri,"w");
+            if(pfd==null)throw new IOException("null descriptor");
+            try(FileOutputStream out=new ParcelFileDescriptor.AutoCloseOutputStream(pfd);InputStream in=new FileInputStream(src)){
+                copyProgress(in,out,src.length(),0,75,"写入所选位置");progress("正在同步写入缓存",76);out.flush();out.getFD().sync();
+            }
+            progress("正在重新读取所选位置并校验",85);
+            try(InputStream in=getContentResolver().openInputStream(uri)){
+                if(in==null||!digestStream(in).equals(digest(src)))throw new IOException("目标文件校验不一致");
+            }
+            return "ZIP已保存并校验至选定位置";
+        });
     }
     void exportDownloads(){
         if(!canExport())return;
@@ -111,35 +140,59 @@ public class MainActivity extends Activity {
             }
         }catch(Exception ignored){}return false;
     }
+    static long copyProgress(InputStream in,OutputStream out,long size,int from,int to,String phase)throws IOException{
+        byte[] b=new byte[65536];long total=0,last=0;int n;
+        progress(phase+"  "+amount(0)+" / "+amount(size),from);
+        while((n=in.read(b))!=-1){
+            if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("interrupted");
+            if(total+n>size)throw new IOException("source size changed");out.write(b,0,n);total+=n;
+            long now=SystemClock.elapsedRealtime();if(now-last>=200){progress(phase+"  "+amount(total)+" / "+amount(size),scaled(total,size,from,to));last=now;}
+        }
+        if(total!=size)throw new IOException("copy incomplete "+total+"/"+size);
+        progress(phase+"  "+amount(total)+" / "+amount(size),to);return total;
+    }
     static String saveVerified(File src,File folder)throws Exception{
         if(!folder.isDirectory()&&!folder.mkdirs()&&!folder.isDirectory())throw new IOException("Cannot create "+folder);
-        File dst=new File(folder,src.getName()),tmp=new File(folder,src.getName()+".tmp");
+        // Keep previous exports intact; do not publish a .zip until the temporary file is flushed and verified.
+        File dst=new File(folder,src.getName());
+        if(dst.exists())dst=new File(folder,src.getName().replace(".zip","-"+System.currentTimeMillis()+".zip"));
+        File tmp=new File(folder,dst.getName()+".part");boolean published=false;
         try{
-            try(InputStream in=new FileInputStream(src);OutputStream out=new FileOutputStream(tmp)){copy(in,out,Long.MAX_VALUE);}
-            if(tmp.length()!=src.length()||!digest(tmp).equals(digest(src)))throw new IOException("Temporary file integrity mismatch");
-            if(dst.exists()&&!dst.delete())throw new IOException("Cannot replace "+dst);
-            if(!tmp.renameTo(dst)){
-                try(InputStream in=new FileInputStream(tmp);OutputStream out=new FileOutputStream(dst)){copy(in,out,Long.MAX_VALUE);}
-                catch(Exception e){dst.delete();throw e;}
+            if(folder.getUsableSpace()>0&&folder.getUsableSpace()<src.length())throw new IOException("Not enough space");
+            String sourceDigest=digest(src);
+            try(InputStream in=new FileInputStream(src);FileOutputStream out=new FileOutputStream(tmp)){
+                copyProgress(in,out,src.length(),0,70,"写入 "+folder.getAbsolutePath());
+                progress("同步存储缓存，请勿拔出 U 盘",72);out.flush();out.getFD().sync();
             }
-            if(dst.length()!=src.length()||!digest(dst).equals(digest(src))){dst.delete();throw new IOException("Export integrity mismatch");}
+            progress("校验临时文件 SHA256",76);
+            if(tmp.length()!=src.length()||!digest(tmp).equals(sourceDigest))throw new IOException("Temporary file integrity mismatch");
+            progress("发布 ZIP 文件",82);
+            if(!tmp.renameTo(dst))throw new IOException("Rename failed; use another export location");
+            published=true;
+            try(RandomAccessFile sync=new RandomAccessFile(dst,"rw")){sync.getFD().sync();}
+            progress("重新读取最终 ZIP 并校验",90);
+            if(dst.length()!=src.length()||!digest(dst).equals(sourceDigest))throw new IOException("Export integrity mismatch");
+            verifyZip(dst,false);
             return dst.getAbsolutePath();
-        }finally{if(tmp.exists())tmp.delete();}
+        }catch(Exception e){if(published)dst.delete();throw e;}
+        finally{if(tmp.exists())tmp.delete();}
     }
-    static String digest(File file)throws Exception{
-        MessageDigest md=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(file)){byte[] b=new byte[32768];int n;while((n=in.read(b))!=-1)md.update(b,0,n);}return hex(md.digest());
+    static String digestStream(InputStream in)throws Exception{
+        MessageDigest md=MessageDigest.getInstance("SHA-256");byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)md.update(b,0,n);return hex(md.digest());
     }
+    static String digest(File file)throws Exception{try(InputStream in=new FileInputStream(file)){return digestStream(in);}}
     @android.annotation.TargetApi(23) @Override public void onRequestPermissionsResult(int r,String[] p,int[] grants){
         super.onRequestPermissionsResult(r,p,grants);if(r==20){if(grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED){boolean usb=usbPermissionPending;usbPermissionPending=false;if(usb)exportUsb();else exportDownloads();}else{usbPermissionPending=false;exportStatus="未获得存储权限，可选择其他保存位置";toast(exportStatus);}}
     }
     interface Exporter {String save(File src)throws Exception;}
     private void performExport(Exporter e){
-        if(!canExport())return;exporting=true;exportStatus="正在导出";exportedPath="";
+        if(!canExport())return;exporting=true;exportStatus="正在导出";exportedPath="";progress("检查源报告",-1);
         final File dir=latestSession(getFilesDir());
         new Thread(()->{try{
             File src=report(dir);if(!src.isFile())src=pack(dir,true);
-            String dest=e.save(src);exportedPath=dest;exportStatus="导出成功："+dest;exporting=false;runOnUiThread(()->{if(!isFinishing())new AlertDialog.Builder(this).setTitle("保存成功").setMessage(dest).setPositiveButton("确定",null).show();});
-        }catch(Exception ex){exportStatus="导出失败，原始数据保留："+ex;exporting=false;android.util.Log.e("ClusterProbe",exportStatus,ex);runOnUiThread(()->toast(exportStatus));}}).start();
+            else try{verifyZip(src,false);}catch(Exception bad){progress("原报告结构异常，重新整理",-1);src=pack(dir,true);}
+            String dest=e.save(src);exportedPath=dest;exportStatus="导出成功："+dest;progress("保存并校验完成，请安全弹出 U 盘",100);exporting=false;runOnUiThread(()->{if(!isFinishing())new AlertDialog.Builder(this).setTitle("保存成功，校验通过").setMessage(dest+"\n\n文件已同步并重新校验。如使用 U 盘，请通过车机安全弹出后再拔出。").setPositiveButton("确定",null).show();});
+        }catch(Exception ex){exportStatus="导出失败，原始数据保留："+ex;progress("保存失败，可重新保存或整理",-1);exporting=false;android.util.Log.e("ClusterProbe",exportStatus,ex);runOnUiThread(()->toast(exportStatus));}}).start();
     }
     private void toast(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
     static File latestSession(File parent){
@@ -149,7 +202,7 @@ public class MainActivity extends Activity {
         }catch(IOException ignored){}
         File[] files=parent.listFiles();File best=null;if(files!=null)for(File f:files)if(f.isDirectory()&&f.getName().startsWith("session-")&&(best==null||f.lastModified()>best.lastModified()))best=f;return best;
     }
-    static File report(File dir){return new File(dir.getParentFile(),"ClusterProbe-R03-"+dir.getName()+".zip");}
+    static File report(File dir){return new File(dir.getParentFile(),"ClusterProbe-R04-"+dir.getName()+".zip");}
     static long copy(InputStream in,OutputStream out,long max)throws IOException{
         byte[] b=new byte[32768];long total=0;int n;
         while((n=in.read(b))!=-1){if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("interrupted");if(total+n>max)throw new IOException("size limit");out.write(b,0,n);total+=n;}return total;
@@ -159,29 +212,103 @@ public class MainActivity extends Activity {
         try(FileOutputStream out=new FileOutputStream(f)){out.write(s.getBytes(UTF8));}
     }
     static String hex(byte[] bytes){StringBuilder b=new StringBuilder();for(byte x:bytes)b.append(String.format(Locale.US,"%02x",x&255));return b.toString();}
-    static void zipFiles(File root,File f,ZipOutputStream z,StringBuilder manifest)throws Exception{
-        if(f.isDirectory()){File[] a=f.listFiles();if(a==null)throw new IOException("list failed "+f);Arrays.sort(a);for(File child:a)zipFiles(root,child,z,manifest);return;}
-        String path=root.toURI().relativize(f.toURI()).getPath();
-        MessageDigest md=MessageDigest.getInstance("SHA-256");long total=0;z.putNextEntry(new ZipEntry(path));
-        try(InputStream in=new FileInputStream(f)){byte[] b=new byte[32768];int n;while((n=in.read(b))!=-1){z.write(b,0,n);md.update(b,0,n);total+=n;}}
-        z.closeEntry();manifest.append(hex(md.digest())).append("  ").append(total).append("  ").append(path).append("\n");
+    static void collectFiles(File f,List<File> files)throws IOException{
+        if(f.isDirectory()){File[] a=f.listFiles();if(a==null)throw new IOException("list failed "+f);Arrays.sort(a);for(File child:a)collectFiles(child,files);}
+        else if(f.isFile())files.add(f);
     }
     static synchronized File pack(File dir,boolean recovery)throws Exception{
         if(dir==null||!dir.isDirectory())throw new IOException("missing session");
-        File dst=report(dir);File tmp=new File(dst.getPath()+".tmp");
-        if(recovery&&!new File(dir,"capture-complete.txt").isFile())writeFile(new File(dir,"RECOVERED_PARTIAL.txt"),"Recovered after interrupted session; missing stages or files must not be treated as absent services.\n");
+        packing=true;File dst=report(dir),tmp=new File(dst.getPath()+".part");
         try{
+            progress("统计待整理文件",-1);
+            if(recovery&&!new File(dir,"capture-complete.txt").isFile())writeFile(new File(dir,"RECOVERED_PARTIAL.txt"),"Recovered after interrupted session; missing stages or files must not be treated as absent services.\n");
+            List<File> files=new ArrayList<>();collectFiles(dir,files);
+            long total=0,done=0;for(File f:files)total+=f.length();
             StringBuilder manifest=new StringBuilder("SHA256  BYTES  PATH\n");
-            try(ZipOutputStream z=new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))){
-                zipFiles(dir,dir,z,manifest);z.putNextEntry(new ZipEntry("SHA256-MANIFEST.txt"));z.write(manifest.toString().getBytes(UTF8));z.closeEntry();
+            try(FileOutputStream fos=new FileOutputStream(tmp);ZipOutputStream z=new ZipOutputStream(new BufferedOutputStream(fos,65536))){
+                int index=0;byte[] buffer=new byte[65536];long last=0;
+                for(File f:files){
+                    String path=dir.toURI().relativize(f.toURI()).getPath();long size=0;
+                    MessageDigest md=MessageDigest.getInstance("SHA-256");z.putNextEntry(new ZipEntry(path));index++;
+                    try(InputStream in=new FileInputStream(f)){
+                        int n;while((n=in.read(buffer))!=-1){
+                            z.write(buffer,0,n);md.update(buffer,0,n);size+=n;done+=n;
+                            long now=SystemClock.elapsedRealtime();if(now-last>=200){progress("压缩 "+index+"/"+files.size()+"  "+amount(done)+" / "+amount(total),scaled(done,total,0,75));last=now;}
+                        }
+                    }
+                    z.closeEntry();manifest.append(hex(md.digest())).append("  ").append(size).append("  ").append(path).append("\n");
+                }
+                z.putNextEntry(new ZipEntry("SHA256-MANIFEST.txt"));z.write(manifest.toString().getBytes(UTF8));z.closeEntry();
+                progress("写入 ZIP 中央目录并同步缓存",76);z.finish();z.flush();fos.getFD().sync();
             }
-            // Read every entry; ZipInputStream validates CRC at end of each entry.
-            boolean found=false;int count=0;try(ZipInputStream z=new ZipInputStream(new BufferedInputStream(new FileInputStream(tmp)))){
-                ZipEntry entry;byte[] buf=new byte[32768];while((entry=z.getNextEntry())!=null){while(z.read(buf)!=-1){}z.closeEntry();count++;if("SHA256-MANIFEST.txt".equals(entry.getName()))found=true;}
+            verifyZip(tmp,true);
+            if(dst.exists()){
+                // Preserve the previous file until the replacement has been fully validated.
+                File old=new File(dst.getPath()+".previous");if(old.exists()&&!old.delete())throw new IOException("old backup exists");
+                if(!dst.renameTo(old))throw new IOException("backup rename failed");
+                if(!tmp.renameTo(dst)){old.renameTo(dst);throw new IOException("ZIP rename failed");}
+                old.delete();
+            }else if(!tmp.renameTo(dst))throw new IOException("ZIP rename failed");
+            progress("整理并校验完成",100);return dst;
+        }finally{packing=false;if(tmp.exists())tmp.delete();}
+    }
+    static void verifyZip(File f,boolean showProgress)throws Exception{
+        // Verify classic single-volume ZIP EOCD and central directory, then every entry against the manifest.
+        try(RandomAccessFile r=new RandomAccessFile(f,"r")){
+            long len=r.length();if(len<22)throw new IOException("ZIP too short");
+            int n=(int)Math.min(len,65557);byte[] tail=new byte[n];r.seek(len-n);r.readFully(tail);
+            int end=-1;for(int i=n-22;i>=0;i--){
+                if((tail[i]&255)==0x50&&(tail[i+1]&255)==0x4b&&(tail[i+2]&255)==5&&(tail[i+3]&255)==6&&i+22+u16(tail,i+20)==n){end=i;break;}
             }
-            if(!found||count<2)throw new IOException("ZIP validation failed");
-            if(dst.exists()&&!dst.delete())throw new IOException("previous ZIP exists");if(!tmp.renameTo(dst))throw new IOException("ZIP rename failed");return dst;
-        }finally{if(tmp.exists())tmp.delete();}
+            if(end<0)throw new IOException("ZIP end record missing or truncated");
+            long centralSize=u32(tail,end+12),centralOffset=u32(tail,end+16);
+            if(u16(tail,end+4)!=0||u16(tail,end+6)!=0||u16(tail,end+8)!=u16(tail,end+10)||centralOffset+centralSize!=len-n+end)throw new IOException("invalid ZIP central directory");
+        }
+        try(ZipFile z=new ZipFile(f)){
+            ZipEntry entry=z.getEntry("SHA256-MANIFEST.txt");if(entry==null||entry.getSize()>4*MIB)throw new IOException("missing or oversized manifest");
+            String manifest;
+            try(InputStream in=z.getInputStream(entry);ByteArrayOutputStream out=new ByteArrayOutputStream()){copy(in,out,4*MIB);manifest=new String(out.toByteArray(),UTF8);}
+            Set<String> seen=new HashSet<>();long total=0,done=0;List<String[]> rows=new ArrayList<>();
+            for(String line:manifest.split("\n")){
+                if(line.startsWith("SHA256")||line.isEmpty())continue;
+                String[] p=line.split("  ",3);if(p.length!=3||!p[0].matches("[0-9a-f]{64}")||!seen.add(p[2])||p[2].equals("SHA256-MANIFEST.txt"))throw new IOException("invalid manifest row");
+                ZipEntry e=z.getEntry(p[2]);if(e==null||e.isDirectory()||e.getSize()!=Long.parseLong(p[1]))throw new IOException("entry size or path mismatch "+p[2]);
+                total+=e.getSize();rows.add(p);
+            }
+            if(rows.isEmpty()||rows.size()!=z.size()-1)throw new IOException("manifest coverage mismatch");
+            byte[] buf=new byte[65536];int index=0;long last=0;
+            for(String[] p:rows){
+                ZipEntry e=z.getEntry(p[2]);MessageDigest md=MessageDigest.getInstance("SHA-256");CRC32 crc=new CRC32();long size=0;index++;
+                try(InputStream in=z.getInputStream(e)){
+                    int n;while((n=in.read(buf))!=-1){
+                        size+=n;done+=n;md.update(buf,0,n);crc.update(buf,0,n);
+                        long now=SystemClock.elapsedRealtime();if(showProgress&&now-last>=200){progress("校验 "+index+"/"+rows.size()+"  "+amount(done)+" / "+amount(total),scaled(done,total,78,99));last=now;}
+                    }
+                }
+                if(size!=e.getSize()||crc.getValue()!=e.getCrc()||!hex(md.digest()).equals(p[0]))throw new IOException("entry integrity mismatch "+p[2]);
+            }
+        }
+    }
+    static int u16(byte[] a,int i){return (a[i]&255)|((a[i+1]&255)<<8);}
+    static long u32(byte[] a,int i){return (long)u16(a,i)|((long)u16(a,i+2)<<16);}
+    private void rebuild(){
+        if(!canExport())return;final File dir=latestSession(getFilesDir());packing=true;
+        new Thread(()->{try{File dst=pack(dir,true);exportStatus="报告已重新整理："+dst.getName();progress("整理完成，可以保存",100);}
+            catch(Exception e){exportStatus="重新整理失败："+e;progress("原始数据保留",-1);}finally{packing=false;}}).start();
+    }
+    private void recoverR03(){
+        if(Probe.running||Probe.quiescing||exporting||packing||recovering)return;
+        new AlertDialog.Builder(this).setTitle("恢复旧版采集数据").setMessage("仅在车机已有 Root 时读取旧版 ClusterProbe R03 自己的诊断目录。不卸载旧版，不写入旧版目录，不重新采集。")
+            .setNegativeButton("取消",null).setPositiveButton("恢复",(d,w)->{
+                recovering=true;progress("读取 R03 已采集数据",-1);
+                new Thread(()->{try{
+                    File dir=LegacyRecovery.recover(getFilesDir());
+                    File dst=pack(dir,true);
+                    writeFile(new File(getFilesDir(),"latest-session.txt"),dir.getName()+"\n");
+                    exportStatus="R03 数据已恢复："+dst.getName();progress("恢复并整理完成，可以保存",100);
+                }catch(Exception e){exportStatus="恢复失败："+e;progress("旧版数据未修改，请保留 R03",-1);}
+                finally{recovering=false;}}).start();
+            }).show();
     }
     @android.annotation.TargetApi(20) static class Modern20 {static void append(Display d,StringBuilder b){b.append(" state=").append(d.getState());}}
     @android.annotation.TargetApi(21) static class Modern21 {static String abis(){return Arrays.toString(Build.SUPPORTED_ABIS);}static String[] splits(ApplicationInfo a){return a.splitSourceDirs;}}
@@ -197,7 +324,7 @@ public class MainActivity extends Activity {
 
     public static class Probe extends Service implements DisplayManager.DisplayListener {
         static volatile boolean running=false;static volatile String state="尚未开始";
-        static volatile boolean staticDone=false,quiescing=false;
+        static volatile boolean staticDone=false,quiescing=false,stopping=false;
         private ScheduledExecutorService dynamic;private ExecutorService statics;private File dir;private DisplayManager dm;
         private volatile boolean useRoot,finishing;private boolean copyApks;
         private long begin,lastDisplayEvent;private volatile long readyTime;private int seq,period,stage;
@@ -210,13 +337,13 @@ public class MainActivity extends Activity {
         @Override public int onStartCommand(Intent i,int flags,int id){
             String a=i==null?"":i.getAction();
             if("start".equals(a)&&!running&&!quiescing){
-                running=true;staticDone=false;finishing=false;seq=0;period=0;stage=0;marked.clear();useRoot=false;readyTime=0;begin=SystemClock.elapsedRealtime();
+                running=true;staticDone=false;finishing=false;stopping=false;progress("",-1);seq=0;period=0;stage=0;marked.clear();useRoot=false;readyTime=0;begin=SystemClock.elapsedRealtime();
                 state="初始化中，请先保留当前页面";copyApks=i.getBooleanExtra("apks",false);boolean wantRoot=i.getBooleanExtra("root",false);
                 try{
                     notification();
                     dir=new File(getFilesDir(),"session-"+System.currentTimeMillis());if(!dir.mkdirs())throw new IOException("mkdir failed");
                     writeFile(new File(getFilesDir(),"latest-session.txt"),dir.getName()+"\n");
-                    write("README.txt","R03 diagnostic only. No network, CAN, display ownership, or system changes. All times wall ms and elapsed ms. Denied/unsupported/empty/truncated are not evidence of absence.\n");
+                    write("README.txt","R04 diagnostic only. No network, CAN, display ownership, or system changes. All times wall ms and elapsed ms. Denied/unsupported/empty/truncated are not evidence of absence.\n");
                     event("start SDK="+Build.VERSION.SDK_INT);
                     if(dir.getUsableSpace()<16*MIB)event("WARNING low storage: "+dir.getUsableSpace());
                     dynamic=Executors.newSingleThreadScheduledExecutor();statics=Executors.newSingleThreadExecutor();
@@ -399,19 +526,19 @@ public class MainActivity extends Activity {
         @Override public void onDisplayRemoved(int id){change("display-removed",id);}
         @Override public void onDisplayChanged(int id){change("display-changed",id);}
         private synchronized void finish(){
-            if(finishing)return;finishing=true;state="结束采集，正在整理报告";
+            if(finishing)return;finishing=true;stopping=true;state="结束采集，正在整理报告";progress("等待最后一组快照",-1);
             dynamic.execute(()->{
                 try{
                     snapshot("final",true);
                     statics.shutdown();
                     long deadline=SystemClock.elapsedRealtime()+120000;
-                    while(!statics.awaitTermination(1,TimeUnit.SECONDS)&&SystemClock.elapsedRealtime()<deadline){state="正在等待静态采集完成，再整理ZIP";}
+                    while(!statics.awaitTermination(1,TimeUnit.SECONDS)&&SystemClock.elapsedRealtime()<deadline){state="正在等待静态采集完成，再整理ZIP";progress("等待静态采集结束",-1);}
                     if(!statics.isTerminated()){event("static cancellation due to finalization timeout");statics.shutdownNow();if(!statics.awaitTermination(10,TimeUnit.SECONDS))throw new IOException("static worker could not stop; raw session retained");}
                     event("complete snapshots="+seq+" marked="+marked+" staticDone="+staticDone);
                     write("coverage.txt","snapshots="+seq+"\nmarked="+marked+"\nstatic-finished="+staticDone+"\nstatic-success="+new File(dir,"static-complete.txt").isFile()+"\nRoot="+useRoot+"\nAPK export requested="+copyApks+"\nEach command contains exit status and truncation. Missing markers or denied commands are not proof of absence.\n");
                     write("capture-complete.txt","Collection ended normally; individual files may contain permission or compatibility failures.\n");
-                    File dst=pack(dir,false);state="报告完成："+dst.getName()+" ("+(dst.length()/1024)+" KiB)";
-                }catch(Exception e){event("finish failed "+e);state="整理失败，可恢复原始数据："+e;}
+                    File dst=pack(dir,false);state="报告完成："+dst.getName()+" ("+(dst.length()/1024)+" KiB)";progress("整理完成，可以保存",100);
+                }catch(Exception e){event("finish failed "+e);state="整理失败，可恢复原始数据："+e;progress("整理失败，原始数据保留",-1);}
                 finally{stopForeground(true);stopSelf();dynamic.shutdown();}
             });
         }
@@ -423,7 +550,7 @@ public class MainActivity extends Activity {
             new Thread(()->{try{
                 if(d!=null)while(!d.awaitTermination(1,TimeUnit.SECONDS)){}
                 if(s!=null)while(!s.awaitTermination(1,TimeUnit.SECONDS)){}
-            }catch(InterruptedException e){Thread.currentThread().interrupt();}finally{quiescing=false;}}).start();
+            }catch(InterruptedException e){Thread.currentThread().interrupt();}finally{quiescing=false;stopping=false;}}).start();
             super.onDestroy();
         }
     }
