@@ -1,11 +1,31 @@
-# ClusterProbe R03
-Standalone diagnostic for legacy head units. App ID io.github.qizhi.clusterprobe. No production HondataDash changes; no network, Bluetooth, CAN, display ownership changes or system-setting writes. Android 4.2+ (API 17), Holo theme, one DEX, v1 signature verified at minimum API. K2301's actual SDK must be measured, not assumed.
+# ClusterProbe R04
 
-## Operation
-Park. Start once, optionally authorize **existing** Root and matching APK export. Wait for static scan to finish, then hold each state about 60 seconds: OEM navigation, DaVinci dynamic cluster, CarPlay with DaVinci, CarPlay with OEM cluster. Mark stages through notification (sequential) or app (named); markers are optional if notification unavailable. Stop and save to Download (preferred for old OEM UI) or system file picker. Review ZIP before sharing; package list, display-service logs and window titles may contain private or vendor information. No raw full logcat, account data, app private data or automatic uploads. Root is never acquired or modified. If prior debug-signed probe is installed under the same package and fails update, uninstall only that probe after exporting its data; never uninstall HondataDash.
+独立只读诊断工具，适用于 Android 4.2 起的旧车机。版本为 R04（4），包名为 `io.github.qizhi.clusterprobe.r04`。沿用独立工程的调试签名策略，和 R03、正式 HondataDash 共存。不要删除 R03 的历史数据。此版本不连接 FlashPro，不发送 CAN 指令，不申请仪表显示权，不修改车机设置。无网络权限，不自动上传。
 
-## Data and recovery
-Static and dynamic workers are independent. Report includes API/firmware, display callbacks and periodic snapshots, package metadata for all visible installed packages, ranked matching/OEM APKs if enabled, services, filtered window/activity/display logs, command exit/truncation markers, coverage, per-file SHA-256 and ZIP CRC validation. APK cap <=120 MiB adapts to free storage; APK copies are opened as ZIPs and checked for AndroidManifest.xml. Existing Root can read only PackageManager-reported APK paths if ordinary read fails; no arbitrary privileged file access. Permission denials, unsupported commands, filtered/missing data, skipped APKs and absent markers do not establish absence. Capture ends manually, 15 minutes after static pass, or after 30 minutes absolute. If service is killed, raw files remain and export creates a clearly labeled partial report. A failed new report is never replaced by a previous report.
+## 停车采集一次
 
-## Qualification gate
-Build: JDK17, Gradle8.7, SDK33. Run from root: `bash gradlew -p cluster-probe assembleDebug assembleDebugAndroidTest lintDebug`. CI checks minSdk 17, V1 signature, single DEX, API compatibility lint. API 17 and API 25 smoke tests install the actual candidate, launch, run capture in background, mark all four phases, finalize and verify ZIP file hashes, export to Downloads, stop a second session abruptly and recover it. Only both smoke jobs passing unlock the validated APK artifact. Generic AOSP tests cannot validate proprietary K2301/DaVinci services, Root availability, or CarPlay resource ownership. Parked real-device diagnosis remains required.
+1. 停好车，确认车机储存空间和实际 Android API。建议使用已在 Windows 上验证过读写的另一只 U 盘，确认插入的目标盘。勾选相关 APK 会导出匹配的厂商、仪表、导航与 CarPlay 安装包，预算随可用空间调整，上限 120 MiB。已有 Root 只读增强默认关闭，可以拒绝。
+2. 点“开始完整采集”。静态扫描结束后再切换工况。后台监控与静态线程独立。保持每项约 60 秒，切换后从通知栏标记，通知栏不可用时返回应用点“标记当前工况”，再回到目标应用。无法实现的工况请点“工况不可用”并选原因。
+
+| 顺序 | 要保持的状态 |
+| --- | --- |
+| 1 | 原厂导航仪表 |
+| 2 | 达芬奇独立动态仪表 |
+| 3 | CarPlay 与达芬奇动态仪表同时工作 |
+| 4 | CarPlay 与原厂仪表同时工作，释放自定义显示权 |
+
+3. 点“结束采集并整理报告”。等待停止、压缩、同步和校验结束。核对报告名、大小、工况数和缺项原因。部分数据也能导出。静态扫描结束 15 分钟或采集开始 30 分钟后会自动收尾，未标记的工况仍会记为缺项。
+4. 点“保存到 U 盘”或“保存到 Download 文件夹”，等显示校验通过后核对完整路径、字节数和 SHA256。使用车机安全弹出后再拔盘。应用无法验证物理介质离线后的状态。Windows 上先复制到本地并解压，可用 PowerShell 的 `Get-FileHash -Algorithm SHA256 -LiteralPath '报告路径'` 与车机显示值对照。
+5. 保存失败可换盘、换路径或重试。原始数据保留在应用内。整理失败或进程中断后选“重新整理最近报告”。不要卸载应用或清除数据。应用外部目录为单独的备用位置。系统选择器限 API 19 以上，按提供方能力同步和复读文件，无法保证目录同步。选择新建文件，不要覆盖旧报告。
+
+## 诊断数据和隐私
+
+查看 `coverage.txt` 的 COMPLETE 或 PARTIAL、工况结果与限制，以及 `timeline.txt` 的请求时间、真实快照时间、命令限制、包选择和跳过原因。未标记、拒绝、超时、无输出和截断均不能证明车辆不支持相应功能。工况标记由操作者提供，工具不能判定实际屏幕内容。系统版本、硬件、全部可见包的组件和权限、显示快照、过滤后的服务和日志可能包含敏感或厂商信息，分享前请审查 ZIP，尤其是 APK。
+
+## R04 变更和验证
+
+- 固定显示状态与进度，采集、停止、整理和保存互斥。已结束的工作线程全部退出才开放后续操作。新会话不沿用上次的报告。主页不再提供 R03 Root 恢复入口。
+- 独立验证单卷 ZIP 的本地文件头、中央目录、EOCD、CRC、SHA256、清单和覆盖状态。直接保存时检查目标卷与空间，独占创建 .part、文件同步、复读与校验、改名、目录同步，再复读最终文件。优先识别 /mnt/usbdrive1。API 21 起验证目录描述符并 fsync，旧系统或目录操作不受支持时检查 sync 命令退出码和超时。U 盘故障原因不能只凭原来的 0 字节现象确定。
+- 从仓库根目录执行 `bash gradlew -p cluster-probe assembleDebug assembleDebugAndroidTest lintDebug`。JDK 17，Gradle 8.7，AGP 8.5.2，compileSdk 33，minSdk 17，targetSdk 28，单 DEX，V1/V2 签名。仅为独立诊断构建，不用于正式应用发布。
+- 分支工作流校验候选 SHA256，在 API 17 和 25 同包安装，模拟后台四次标记、Activity 重建、停止整理、32/112 MiB 随机数据与 300 个小文件、重复保存、APK 开关、已有 Root 请求和中断恢复。独立夹具覆盖结构损坏、哈希不符、空间不足、拔盘、写入/同步/改名失败、重名和清理。工况在模拟器中只测流程，时间缩短。
+- 验收只从模拟器真实公共 Download 拉取未含 APK 的报告。Linux 用 Python zipfile、unzip 和逐项 SHA256 验证，Windows 用 Expand-Archive 解压核对清单、字节和 SHA256。模拟外部存储、故障注入不等于真实车机的 USB、FAT/exFAT、Root、厂商显示服务或 CarPlay。仍须停车实测。

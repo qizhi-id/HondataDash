@@ -5,7 +5,7 @@ import android.os.*;
 import android.view.*;
 import android.widget.*;
 import java.io.*;
-import java.security.MessageDigest;
+import static io.github.qizhi.clusterprobe.Session.Step;
 import java.util.*;
 import java.util.zip.*;
 
@@ -16,7 +16,7 @@ public class ProbeSmoke extends Instrumentation {
     static void await(Check c,long ms,String description)throws Exception{
         long deadline=SystemClock.elapsedRealtime()+ms;
         do{if(c.ok())return;SystemClock.sleep(200);}while(SystemClock.elapsedRealtime()<deadline);
-        throw new Exception("timeout: "+description);
+        throw new Exception("timeout: "+description+" "+Session.current.step+" "+Session.current.message);
     }
     static byte[] bytes(ZipFile z,String name)throws Exception{
         ZipEntry entry=z.getEntry(name);require(entry!=null,"missing "+name);try(InputStream in=z.getInputStream(entry);ByteArrayOutputStream out=new ByteArrayOutputStream()){MainActivity.copy(in,out,Long.MAX_VALUE);return out.toByteArray();}
@@ -39,6 +39,11 @@ public class ProbeSmoke extends Instrumentation {
                 require(text(z,"coverage.txt").contains("static-success=true"),"static scan failed");
                 require(z.getEntry("packages_inventory.txt")!=null,"missing inventory");
                 String timeline=text(z,"timeline.txt");for(int n=0;n<4;n++)require(timeline.contains("marker "+MainActivity.STAGES[n]),"missing captured stage "+n);
+                String coverage=text(z,"coverage.txt");
+                for(String stage:MainActivity.STAGES){
+                    require(coverage.contains("stage="+stage+" snapshots=1 reason=ok"),"stage not captured "+stage);
+                    require(timeline.contains("marker-request "+stage+" elapsed=")&&timeline.contains("marker-result "+stage+" snapshot="),"missing timestamps");
+                }
                 require(text(z,"root-status.txt").contains("not requested"),"unexpected root");
                 require(z.getEntry("capture-complete.txt")!=null,"missing completed marker");
             }else require(z.getEntry("RECOVERED_PARTIAL.txt")!=null,"partial report mislabeled");
@@ -49,68 +54,149 @@ public class ProbeSmoke extends Instrumentation {
         if(v instanceof ViewGroup){ViewGroup g=(ViewGroup)v;for(int n=0;n<g.getChildCount();n++){Button b=button(g.getChildAt(n),label);if(b!=null)return b;}}
         return null;
     }
-    static void requireClick(Button b){if(!b.performClick())throw new IllegalStateException("export button click failed");}
+    static final String DOWNLOAD="保存到 Download 文件夹",USB="保存到 U 盘",START="开始完整采集",
+            STOP="结束采集并整理报告",REBUILD="重新整理最近报告";
+    volatile MainActivity resumed;
+    @Override public void callActivityOnResume(Activity activity){
+        super.callActivityOnResume(activity);
+        if(activity instanceof MainActivity)resumed=(MainActivity)activity;
+    }
+    Button find(String label){return button(resumed.getWindow().getDecorView(),label);}
+    boolean enabled(String name){
+        final boolean[] result={false};
+        runOnMainSync(()->result[0]=find(name)!=null&&find(name).isEnabled());
+        return result[0];
+    }
+    void click(String label)throws Exception{
+        await(()->enabled(label),5000,"enable "+label);
+        boolean[] clicked={false};
+        runOnMainSync(()->clicked[0]=find(label).performClick());
+        require(clicked[0],"click "+label);
+    }
+    void step(Step step,int seconds)throws Exception{
+        await(()->Session.current.step==step||Session.current.step==Step.ERROR,seconds*1000L,step.toString());
+        require(Session.current.step==step,"expected "+step+" got "+Session.current.step+" "+Session.current.message);
+    }
+    void monitor(boolean saving)throws Exception{
+        long end=SystemClock.elapsedRealtime()+300000;
+        int last=-1,changes=0;
+        boolean io=false,verify=false;
+        while(SystemClock.elapsedRealtime()<end){
+            Session s=Session.current;
+            if(s.step==Step.ERROR)throw new IOException(s.message);
+            if(!s.busy())break;
+            require(!s.canSave()&&s.percent<100,"unlocked or 100 before completion");
+            if(s.percent>=0){
+                require(s.percent>=last,"progress reversed "+last+" -> "+s.percent);
+                if(s.percent>last)changes++;
+                last=s.percent;
+                if(saving?s.step==Step.EXPORTING&&last>=15:s.step==Step.PACKING)io=true;
+                if(saving?s.step==Step.EXPORT_VERIFYING&&last>=47:s.step==Step.VERIFYING)verify=true;
+            }
+            SystemClock.sleep(5);
+        }
+        require(io&&verify&&changes>=3,"missing progress: save="+saving+" io="+io+" verify="+verify+" steps="+changes);
+        require(Session.current.step==(saving?Step.SUCCESS:Step.READY)&&Session.current.percent==100,"unfinished "+Session.current.message);
+        android.util.Log.i("ClusterProbe","PROGRESS_PASS save="+saving+" changes="+changes);
+    }
+    static void fixture(File dir,int mib)throws Exception{
+        try(FileOutputStream out=new FileOutputStream(new File(dir,"test-large-payload.bin"))){
+            Random rng=new Random(42);byte[] chunk=new byte[65536];
+            for(int i=0;i<mib*16;i++){rng.nextBytes(chunk);out.write(chunk);}
+        }
+        for(int i=0;i<300;i++)MainActivity.writeFile(new File(dir,"many/part-"+i+".txt"),"test "+i+"\n");
+    }
+    static File publicExport(File src)throws Exception{
+        File dst=new File(Session.current.destination.split("\n",2)[0]);
+        require(dst.getParentFile().getCanonicalFile().equals(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).getCanonicalFile()),"not public Download");
+        String hash=MainActivity.digest(dst);
+        require(dst.length()==src.length()&&hash.equals(MainActivity.digest(src)),"export digest");
+        require(Session.current.destination.contains(hash),"missing displayed digest");
+        return dst;
+    }
     @Override public void onStart(){
         Bundle out=new Bundle();
         try{
             Context c=getTargetContext();
             Intent launch=new Intent(c,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            MainActivity a=(MainActivity)startActivitySync(launch);waitForIdleSync();
-            runOnMainSync(()->a.startProbe(false,false));
-            await(()->MainActivity.Probe.running,15000,"service launch");
-            await(()->MainActivity.Probe.staticDone,180000,"static pass");
-            // Activity leaves foreground, but service continues and markers still arrive.
-            runOnMainSync(()->a.moveTaskToBack(true));
+            MainActivity first=(MainActivity)startActivitySync(launch);waitForIdleSync();
+            require(!enabled(DOWNLOAD)&&!enabled(STOP),"enabled before capture");
+            runOnMainSync(()->{first.startProbe(false,false);first.startProbe(true,true);});
+            step(Step.COLLECTING,180);
+            require(!enabled(DOWNLOAD)&&!enabled(START),"enabled during capture");
+            runOnMainSync(first::recreate);
+            await(()->resumed!=null&&resumed!=first&&enabled(STOP),15000,"recreate");
+            require(!enabled(DOWNLOAD)&&!enabled(START),"recreated UI lost active state");
+            runOnMainSync(()->resumed.moveTaskToBack(true));
             for(int n=0;n<4;n++){
                 c.startService(new Intent(c,MainActivity.Probe.class).setAction("mark").putExtra("marker",MainActivity.STAGES[n]));
-                SystemClock.sleep(2000);
+                SystemClock.sleep(2500);
             }
-            c.startService(new Intent(c,MainActivity.Probe.class).setAction("stop"));
-            await(()->!MainActivity.Probe.running&&!MainActivity.Probe.quiescing,180000,"normal finalization");
-            File dir=MainActivity.latestSession(c.getFilesDir());require(dir!=null,"missing session");
+            MainActivity a=(MainActivity)startActivitySync(new Intent(c,MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TASK));
+            waitForIdleSync();
+            click(STOP);
+            require(!enabled(STOP)&&!enabled(DOWNLOAD)&&!enabled(START),"buttons active while stopping");
+            step(Step.READY,240);
+            File dir=MainActivity.latestSession(c.getFilesDir());
+            require(dir!=null&&Session.current.percent==100,"missing report or progress");
             File report=MainActivity.report(dir);verify(report,true);
-            require(MainActivity.progressPercent==100,"packing progress incomplete");
-            // Simulate realistic volume of APK/diagnostic binary data and validate a re-packed report.
-            File sample=new File(dir,"test-large-payload.bin");
-            try(FileOutputStream payload=new FileOutputStream(sample)){
-                Random rng=new Random(42);byte[] chunk=new byte[65536];
-                for(int i=0;i<512;i++){rng.nextBytes(chunk);payload.write(chunk);}
-            }
-            report=MainActivity.pack(dir,true);verify(report,true);
-            File broken=new File(c.getFilesDir(),"truncated-test.zip");
-            try(InputStream in=new FileInputStream(report);OutputStream dest=new FileOutputStream(broken)){
-                byte[] chunk=new byte[65536];long remaining=report.length()-22;
-                while(remaining>0){int n=in.read(chunk,0,(int)Math.min(chunk.length,remaining));if(n<0)throw new IOException("fixture truncated");dest.write(chunk,0,n);remaining-=n;}
-            }
-            boolean rejected=false;try{MainActivity.verifyZip(broken,false);}catch(Exception expected){rejected=true;}
-            require(rejected,"truncated central directory accepted");broken.delete();
-            MainActivity b=(MainActivity)startActivitySync(new Intent(c,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TASK));waitForIdleSync();
-            final Button export=button(b.getWindow().getDecorView(),"保存到 Download 文件夹");require(export!=null,"missing export UI");
-            runOnMainSync(()->{requireClick(export);});
-            try{await(()->!MainActivity.exportedPath.isEmpty()||MainActivity.exportStatus.startsWith("导出失败"),60000,"legacy external export");}
-            catch(Exception e){throw new Exception(e+"; status="+MainActivity.exportStatus+"; storage="+Environment.getExternalStorageState()+"; download="+Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS));}
-            require(!MainActivity.exportedPath.isEmpty(),"export failed: "+MainActivity.exportStatus);
-            File downloads=new File(MainActivity.exportedPath);
-            require(downloads.getName().equals(report.getName()),"wrong output filename");
-            require(MainActivity.progressPercent==100,"export progress incomplete");
-            require(MainActivity.digest(downloads).equals(MainActivity.digest(report)),"external copy digest");
+            fixture(dir,Build.VERSION.SDK_INT==25?112:32);
+            click(REBUILD);
+            require(!enabled(DOWNLOAD)&&!enabled(START)&&!enabled(REBUILD),"buttons active during packing");
+            monitor(false); verify(report,true);
+            click(USB);
+            step(Step.ERROR,180);
+            require(Session.current.percent!=100&&Session.current.canSave()&&Session.current.destination.isEmpty(),"USB false positive");
+            click(DOWNLOAD);
+            require(!enabled(START)&&!enabled(STOP)&&!enabled(DOWNLOAD)&&!enabled(USB),"buttons active during save");
+            monitor(true);
+            File downloads=publicExport(report);
+            require(downloads.getName().equals(report.getName()),"unexpected file name");
             verify(downloads,true);
-            out.putString("exportPath",downloads.getAbsolutePath());
-            File secondary=new File(downloads.getParentFile(),"secondary-export");require(secondary.mkdir()||secondary.isDirectory(),"secondary directory");
-            File duplicate=new File(MainActivity.saveVerified(report,secondary));verify(duplicate,true);
-            File duplicate2=new File(MainActivity.saveVerified(report,secondary));require(!duplicate.equals(duplicate2)&&duplicate.isFile(),"existing export overwritten");verify(duplicate2,true);
-            File invalidTarget=new File(c.getFilesDir(),"not-a-directory");MainActivity.writeFile(invalidTarget,"test");
-            boolean refused=false;try{MainActivity.saveVerified(report,invalidTarget);}catch(Exception expected){refused=true;}
-            require(refused,"invalid destination was accepted");require(report.isFile(),"original report lost");
-            runOnMainSync(()->b.startProbe(false,false));
-            await(()->MainActivity.Probe.running&&MainActivity.Probe.staticDone,180000,"second capture static pass");
-            File partial=MainActivity.latestSession(c.getFilesDir());require(partial!=null&&!partial.equals(dir),"new session pointer");
+            String hash=MainActivity.digest(downloads);
+            click(DOWNLOAD);
+            step(Step.SUCCESS,300);
+            File second=publicExport(report);
+            require(!second.equals(downloads)&&hash.equals(MainActivity.digest(downloads)),"previous export changed");
+            try(RandomAccessFile broken=new RandomAccessFile(report,"rw")){broken.setLength(report.length()-22);}
+            click(DOWNLOAD);
+            step(Step.ERROR,60);
+            require(!Session.current.canSave()&&Session.current.percent!=100,"accepted corrupt source");
+            click(REBUILD);step(Step.READY,300);verify(report,true);
+            require(!MainActivity.Probe.rootGranted("exit=1\nuid=0")&&!MainActivity.Probe.rootGranted("ERROR missing su")&&
+                !MainActivity.Probe.rootGranted("exit=0\nuid=10000")&&MainActivity.Probe.rootGranted("exit=0\ntruncated=false\nuid=0(root)"),"Root status parsing");
+            runOnMainSync(()->a.startProbe(true,true));
+            step(Step.COLLECTING,240);
+            File partial=MainActivity.latestSession(c.getFilesDir());
+            require(partial!=null&&!partial.equals(dir)&&!enabled(DOWNLOAD),"stale session");
+            require(new File(partial,"static-complete.txt").isFile(),"second static failed");
+            File testApk=new File(partial,"apks/"+getContext().getPackageName()+"/0.apk");
+            require(testApk.isFile()&&testApk.length()>0,"test package APK was not copied");
+            runOnMainSync(()->a.mark(0,"设备不支持"));
+            SystemClock.sleep(500);
             c.stopService(new Intent(c,MainActivity.Probe.class));
-            await(()->!MainActivity.Probe.running&&!MainActivity.Probe.quiescing,30000,"interrupted service quiescence");
-            require(!MainActivity.report(partial).exists(),"interruption should not create normal report");
-            verify(MainActivity.pack(partial,true),false);
-            out.putString("stream","\nSMOKE_PASS API="+Build.VERSION.SDK_INT+" install/start/background/markers/32MiB/EOCD/zip/digests/export/progress/recovery path="+out.getString("exportPath")+"\n");
+            step(Step.ERROR,60);
+            require(!Session.current.canSave()&&!MainActivity.report(partial).exists(),"interruption published as complete");
+            click(REBUILD);step(Step.READY,180);
+            File recovered=MainActivity.report(partial);verify(recovered,false);
+            try(ZipFile zip=new ZipFile(recovered)){
+                require(text(zip,"coverage.txt").contains("status=PARTIAL")&&text(zip,"timeline.txt").contains("unavailable "+MainActivity.STAGES[0]),"wrong partial state");
+                String root=text(zip,"root-status.txt");
+                require(root.contains("requested=true")&&root.contains("granted="),"missing Root result");
+                android.util.Log.i("ClusterProbe","ROOT_APK_PASS "+root.replace('\n',' '));
+            }
+            ArchiveCases.run(c.getCacheDir());
+            StorageCases.run(c.getCacheDir());
+            require(hash.equals(MainActivity.digest(downloads)),"original export damaged");
+            out.putString("stream","\nSMOKE_PASS API="+Build.VERSION.SDK_INT+
+                " checks=background,recreate,4markers,large,many,progress,export,retry,recovery,root,apks,corruption,storage"+
+                " sha256="+hash+" bytes="+downloads.length()+" path="+downloads.getAbsolutePath()+"\n");
             finish(Activity.RESULT_OK,out);
-        }catch(Throwable e){out.putString("stream","\nSMOKE_FAIL "+android.util.Log.getStackTraceString(e)+"\n");finish(Activity.RESULT_CANCELED,out);}
+        }catch(Throwable e){
+            android.util.Log.e("ClusterProbe","SMOKE_FAIL "+Session.current.message,e);
+            out.putString("stream","\nSMOKE_FAIL "+android.util.Log.getStackTraceString(e)+"\n");finish(Activity.RESULT_CANCELED,out);
+        }
     }
 }
