@@ -38,7 +38,7 @@ public class MainActivity extends Activity {
         root=new CheckBox(this);root.setText("使用已有 Root 增强只读诊断（可选）");l.addView(root);
         apks=new CheckBox(this);apks.setText("导出匹配的厂商/仪表/CarPlay 安装包（可选）");l.addView(apks);
         button(l,"开始完整采集",v->{
-            if(Probe.running||exporting)return;
+            if(Probe.running||Probe.quiescing||exporting)return;
             new AlertDialog.Builder(this).setMessage("仅停车时操作。诊断不连接网络、不写系统、不控制显示或CAN。系统日志及应用元数据可能包含厂商信息，请审查ZIP后再分享。Root仅使用已有授权。")
                 .setNegativeButton("取消",null).setPositiveButton("开始",(d,w)->startProbe(root.isChecked(),apks.isChecked())).show();
         });
@@ -58,7 +58,7 @@ public class MainActivity extends Activity {
     }
     private void button(LinearLayout l,String name,android.view.View.OnClickListener cb){Button b=new Button(this);b.setText(name);b.setOnClickListener(cb);l.addView(b);}
     @Override protected void onDestroy(){ui.removeCallbacks(refresh);super.onDestroy();}
-    private boolean canExport(){if(Probe.running||exporting){toast("采集或整理正在进行");return false;}if(latestSession(getFilesDir())==null){toast("暂无诊断数据");return false;}return true;}
+    private boolean canExport(){if(Probe.running||Probe.quiescing||exporting){toast("采集或整理正在进行");return false;}if(latestSession(getFilesDir())==null){toast("暂无诊断数据");return false;}return true;}
     private void chooseExport(){
         if(!canExport())return;if(Build.VERSION.SDK_INT<19){exportDownloads();return;}
         Intent i=new Intent("android.intent.action.CREATE_DOCUMENT").addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip").putExtra(Intent.EXTRA_TITLE,"ClusterProbe-R03-"+System.currentTimeMillis()+".zip");
@@ -150,7 +150,7 @@ public class MainActivity extends Activity {
 
     public static class Probe extends Service implements DisplayManager.DisplayListener {
         static volatile boolean running=false;static volatile String state="尚未开始";
-        static volatile boolean staticDone=false;
+        static volatile boolean staticDone=false,quiescing=false;
         private ScheduledExecutorService dynamic;private ExecutorService statics;private File dir;private DisplayManager dm;
         private volatile boolean useRoot,finishing;private boolean copyApks;
         private long begin,lastDisplayEvent;private volatile long readyTime;private int seq,period,stage;
@@ -162,7 +162,7 @@ public class MainActivity extends Activity {
         @Override public IBinder onBind(Intent i){return null;}
         @Override public int onStartCommand(Intent i,int flags,int id){
             String a=i==null?"":i.getAction();
-            if("start".equals(a)&&!running){
+            if("start".equals(a)&&!running&&!quiescing){
                 running=true;staticDone=false;finishing=false;seq=0;period=0;stage=0;marked.clear();useRoot=false;readyTime=0;begin=SystemClock.elapsedRealtime();
                 state="初始化中，请先保留当前页面";copyApks=i.getBooleanExtra("apks",false);boolean wantRoot=i.getBooleanExtra("root",false);
                 try{
@@ -223,7 +223,7 @@ public class MainActivity extends Activity {
             finally{staticDone=true;readyTime=SystemClock.elapsedRealtime();event("static finished");if(!finishing)state="静态采集结束；现在依次切换四种工况";}
         }
         private void inventory(){
-            PackageManager pm=getPackageManager();StringBuilder all=new StringBuilder();ArrayList<PackageInfo> candidates=new ArrayList<>();
+            PackageManager pm=getPackageManager();StringBuilder all=new StringBuilder();ArrayList<PackageInfo> candidates=new ArrayList<>();Map<String,Integer> scores=new HashMap<>();
             long usable=dir.getUsableSpace();long left=Math.min(120*MIB,Math.max(0,(usable-48*MIB)/2));
             event("APK budget bytes="+left+" free="+usable);
             List<PackageInfo> packages=pm.getInstalledPackages(0);
@@ -240,23 +240,45 @@ public class MainActivity extends Activity {
                     if(detail.receivers!=null)for(ActivityInfo x:detail.receivers)s.append("receiver ").append(x.name).append(" exported=").append(x.exported).append(" permission=").append(x.permission).append("\n");
                     if(detail.providers!=null)for(ProviderInfo x:detail.providers)s.append("provider ").append(x.name).append(" authority=").append(x.authority).append(" exported=").append(x.exported).append("\n");
                     write("packages/"+name+".txt",s.toString());
-                    if(CANDIDATE.matcher(name+" "+label+" "+s).find()||(sys&&isVendorPackage(name)))candidates.add(p);
+                    boolean match=CANDIDATE.matcher(name+" "+label+" "+s).find();if(match||(sys&&isVendorPackage(name))){candidates.add(p);scores.put(name,match?Math.max(2,priority(p)):0);}
                 }catch(Exception e){event("package metadata failed "+p.packageName+" "+e);}
             }
             write("packages_inventory.txt",all.toString());event("packages="+packages.size()+" candidates="+candidates.size());
             if(!copyApks){event("APK export not requested");return;}
-            Collections.sort(candidates,(a,b)->priority(b)-priority(a));
+            Collections.sort(candidates,(a,b)->scores.get(b.packageName)-scores.get(a.packageName));
             for(PackageInfo p:candidates){
                 if(Thread.currentThread().isInterrupted())break;ApplicationInfo ai=p.applicationInfo;
                 ArrayList<String> paths=new ArrayList<>();paths.add(ai.sourceDir);if(Build.VERSION.SDK_INT>=21){String[] splits=Modern21.splits(ai);if(splits!=null)paths.addAll(Arrays.asList(splits));}
                 for(int idx=0;idx<paths.size();idx++){
                     if(Thread.currentThread().isInterrupted())break;File src=new File(paths.get(idx));File dst=new File(dir,"apks/"+p.packageName+"/"+idx+".apk");
-                    if(!src.isFile()||!src.canRead()){event("APK unreadable "+p.packageName+" "+idx);continue;}
-                    if(src.length()>left||dir.getUsableSpace()<2*src.length()+48*MIB){event("APK budget/storage skip "+p.packageName+" "+idx+" bytes="+src.length());continue;}
-                    try{dst.getParentFile().mkdirs();try(InputStream in=new FileInputStream(src);OutputStream out=new FileOutputStream(dst)){left-=copy(in,out,left);}event("APK exported "+p.packageName+" index="+idx+" bytes="+dst.length());}
-                    catch(Exception e){dst.delete();event("APK copy failed "+p.packageName+" "+e);}
+                    boolean normal=src.isFile()&&src.canRead();
+                    long limit=Math.min(left,Math.max(0,(dir.getUsableSpace()-48*MIB)/2));
+                    if(limit<=0||src.length()>limit){event("APK budget/storage skip "+p.packageName+" "+idx+" bytes="+src.length());continue;}
+                    if(!normal&&!useRoot){event("APK unreadable "+p.packageName+" "+idx);continue;}
+                    try{
+                        dst.getParentFile().mkdirs();long size;
+                        if(normal){try(InputStream in=new FileInputStream(src);OutputStream out=new FileOutputStream(dst)){size=copy(in,out,limit);}}
+                        else size=rootCopyApk(src,dst,limit);
+                        try(ZipFile z=new ZipFile(dst)){if(z.getEntry("AndroidManifest.xml")==null)throw new IOException("not an APK");}
+                        left-=size;event("APK exported "+p.packageName+" index="+idx+" bytes="+size+" root="+(!normal));
+                    }catch(Exception e){dst.delete();event("APK copy failed "+p.packageName+" "+e);}
                 }
             }
+        }
+        private long rootCopyApk(File src,File dst,long limit)throws Exception{
+            // Only PackageManager-reported APK paths, no arbitrary files or privileged writes.
+            String path=src.getAbsolutePath();
+            if(!path.matches("^/(system|vendor|data/app|product|oem|mnt/asec|system_ext|custom)/[A-Za-z0-9_./@+=,-]+[.]apk$")||path.contains("/../")||!useRoot)throw new IOException("unsupported APK source path");
+            java.lang.Process p=new ProcessBuilder("su","-c","cat '"+path+"' 2>/dev/null").start();
+            FutureTask<Long> task=new FutureTask<>(()->{try(InputStream in=p.getInputStream();OutputStream out=new FileOutputStream(dst)){return copy(in,out,limit);}});
+            Thread worker=new Thread(task);worker.setDaemon(true);worker.start();
+            try{
+                long size=task.get(60,TimeUnit.SECONDS);
+                long deadline=SystemClock.elapsedRealtime()+2000;Integer code=null;
+                while(SystemClock.elapsedRealtime()<deadline){try{code=p.exitValue();break;}catch(IllegalThreadStateException e){Thread.sleep(50);}}
+                if(code==null||code!=0||size<=0)throw new IOException("root APK read failed");
+                return size;
+            }finally{task.cancel(true);p.destroy();}
         }
         private boolean isVendorPackage(String name){
             return !name.equals("android")&&!name.startsWith("com.android.")&&!name.startsWith("com.google.")&&!name.startsWith("com.qualcomm.")&&!name.startsWith("com.mediatek.");
@@ -349,7 +371,13 @@ public class MainActivity extends Activity {
         @Override public void onDestroy(){
             if(dm!=null)try{dm.unregisterDisplayListener(this);}catch(Exception ignored){}
             if(!finishing&&running)event("service destroyed before normal completion");
-            if(dynamic!=null)dynamic.shutdownNow();if(statics!=null)statics.shutdownNow();running=false;super.onDestroy();
+            final ExecutorService d=dynamic,s=statics;quiescing=true;
+            if(d!=null)d.shutdownNow();if(s!=null)s.shutdownNow();running=false;
+            new Thread(()->{try{
+                if(d!=null)while(!d.awaitTermination(1,TimeUnit.SECONDS)){}
+                if(s!=null)while(!s.awaitTermination(1,TimeUnit.SECONDS)){}
+            }catch(InterruptedException e){Thread.currentThread().interrupt();}finally{quiescing=false;}}).start();
+            super.onDestroy();
         }
     }
 }
