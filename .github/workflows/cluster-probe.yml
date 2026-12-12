@@ -63,19 +63,25 @@ jobs:
           api-level: ${{ matrix.api }}
           target: default
           arch: x86
+          sdcard-path-or-size: 512M
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
           script: |
             adb shell getprop ro.build.version.sdk
+            adb shell df
+            adb shell ls -ld /sdcard /mnt/sdcard /storage/sdcard0
             adb install -r delivery/HondataDash-ClusterProbe-R03.apk
             adb install -r delivery/ClusterProbe-SmokeTest.apk
             if [ "${{ matrix.api }}" -ge 23 ]; then adb shell pm grant io.github.qizhi.clusterprobe android.permission.WRITE_EXTERNAL_STORAGE; fi
             adb shell am instrument -w io.github.qizhi.clusterprobe.test/io.github.qizhi.clusterprobe.ProbeSmoke | tee smoke-result.txt
+            adb logcat -d -s ClusterProbe:V AndroidRuntime:E > smoke-logcat.txt
             grep -F "SMOKE_PASS API=${{ matrix.api }}" smoke-result.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: smoke-api-${{ matrix.api }}
-          path: smoke-result.txt
+          path: |
+            smoke-result.txt
+            smoke-logcat.txt
   delivery:
     needs: [build, smoke]
     runs-on: ubuntu-latest
