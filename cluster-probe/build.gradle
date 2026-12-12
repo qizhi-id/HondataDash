@@ -3,12 +3,12 @@ android {
  namespace 'io.github.qizhi.clusterprobe'
  compileSdk 33
  defaultConfig {
-  applicationId 'io.github.qizhi.clusterprobe'
+  applicationId 'io.github.qizhi.clusterprobe.r04'
   minSdk 17
   multiDexEnabled false
   targetSdk 28
-  versionCode 3
-  versionName 'R03'
+  versionCode 4
+  versionName 'R04'
   testInstrumentationRunner 'io.github.qizhi.clusterprobe.ProbeSmoke'
  }
  signingConfigs { debug { enableV1Signing true; enableV2Signing true } }
