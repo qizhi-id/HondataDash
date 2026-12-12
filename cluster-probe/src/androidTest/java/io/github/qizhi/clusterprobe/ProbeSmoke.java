@@ -30,8 +30,8 @@ public class ProbeSmoke extends Instrumentation {
             for(String line:manifest.split("\n")){
                 if(line.startsWith("SHA256")||line.isEmpty())continue;
                 String[] p=line.split("  ",3);require(p.length==3,"manifest format");
-                byte[] data=bytes(z,p[2]);require(data.length==Long.parseLong(p[1]),"size "+p[2]);
-                require(MainActivity.hex(MessageDigest.getInstance("SHA-256").digest(data)).equals(p[0]),"digest "+p[2]);count++;
+                ZipEntry entry=z.getEntry(p[2]);require(entry!=null,"missing "+p[2]);require(entry.getSize()==Long.parseLong(p[1]),"size "+p[2]);
+                try(InputStream in=z.getInputStream(entry)){require(MainActivity.digestStream(in).equals(p[0]),"digest "+p[2]);}count++;
             }
             require(count==z.size()-1,"manifest coverage mismatch");
             if(complete){
